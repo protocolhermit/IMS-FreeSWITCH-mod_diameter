@@ -11,7 +11,7 @@ mod_diameter.so: $(SRCS) $(HDRS)
 	$(CC) -shared $(CFLAGS) -o $@ $(SRCS) $(LDLIBS)
 
 install: mod_diameter.so
-	sudo cp mod_diameter.so $(MODDIR)/
+	cp mod_diameter.so $(MODDIR)/
 
 clean:
 	rm -f mod_diameter.so
