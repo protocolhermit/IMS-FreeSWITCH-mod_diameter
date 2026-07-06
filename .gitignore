@@ -1,1 +1,4 @@
 .worktrees/
+mod_diameter.so
+*.o
+tests/peer/venv/
