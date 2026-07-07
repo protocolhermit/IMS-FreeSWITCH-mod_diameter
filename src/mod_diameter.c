@@ -2,6 +2,7 @@
 #include <freeDiameter/freeDiameter-host.h>
 #include <freeDiameter/libfdcore.h>
 #include <dlfcn.h>
+#include "dm_config.h"
 
 SWITCH_MODULE_LOAD_FUNCTION(mod_diameter_load);
 SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_diameter_shutdown);
@@ -9,6 +10,8 @@ SWITCH_MODULE_DEFINITION(mod_diameter, mod_diameter_load, mod_diameter_shutdown,
 
 static struct {
 	int fd_started;
+	dm_config_t *cfg;
+	switch_thread_rwlock_t *cfg_rwlock;
 } globals;
 
 /* Reads only the freediameter-config setting; full config parsing arrives with dm_config. */
@@ -63,8 +66,12 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_diameter_load)
 		fd_core_wait_shutdown_complete();
 		return SWITCH_STATUS_GENERR;
 	}
-	/* dm_config_load() + dispatch registration slots in here (Tasks 4/9);
-	 * it must run after parseconf (dictionaries loaded) and before start (CER advertisement). */
+	switch_thread_rwlock_create(&globals.cfg_rwlock, pool);
+	if (!(globals.cfg = dm_config_load())) {
+		fd_core_shutdown();
+		fd_core_wait_shutdown_complete();
+		return SWITCH_STATUS_GENERR;
+	}
 	if (fd_core_start() != 0) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "diameter: fd_core_start failed\n");
 		fd_core_shutdown();
@@ -83,6 +90,8 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_diameter_shutdown)
 		fd_core_shutdown();
 		fd_core_wait_shutdown_complete();
 	}
+	dm_config_free(globals.cfg);
+	globals.cfg = NULL;
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "diameter: shutdown complete\n");
 	return SWITCH_STATUS_SUCCESS;
 }

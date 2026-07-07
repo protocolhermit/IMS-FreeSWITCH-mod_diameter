@@ -35,6 +35,41 @@
         <param name="freediameter-config" value="/tmp/dm_fs/freeDiameter.conf"/>
         <param name="default-timeout-ms" value="5000"/>
       </settings>
+      <dictionary>
+        <define name="User-Identity"   code="700" vendor-id="10415" base-type="grouped"/>
+        <define name="MSISDN"          code="701" vendor-id="10415" base-type="octetstring"/>
+        <define name="User-Data"       code="606" vendor-id="10415" base-type="octetstring"/>
+        <define name="Sh-User-Data"    code="702" vendor-id="10415" base-type="octetstring"/>
+        <define name="Data-Reference"  code="703" vendor-id="10415" base-type="integer32"/>
+        <define name="Public-Identity" code="601" vendor-id="10415" base-type="octetstring"/>
+      </dictionary>
+      <applications>
+        <application id="16777217" name="Sh" vendor-id="10415" dest-realm="mmtel.test">
+          <command code="306" name="UDR">
+            <avp name="User-Identity" mandatory="true">
+              <avp name="Public-Identity" source="var" value="sip_to_uri" mandatory="true"/>
+            </avp>
+            <avp name="Data-Reference" source="const" value="0" mandatory="true"/>
+          </command>
+          <command code="309" name="PNR"/>
+        </application>
+        <application id="4" name="Ro" dest-realm="mmtel.test">
+          <command code="272" name="CCR">
+            <avp name="Service-Context-Id" source="const" value="32260@3gpp.org" mandatory="true"/>
+            <avp name="CC-Request-Type" source="var" value="cc_request_type" mandatory="true"/>
+            <avp name="CC-Request-Number" source="var" value="cc_request_number" mandatory="true"/>
+            <avp name="Subscription-Id">
+              <avp name="Subscription-Id-Type" source="const" value="0"/>
+              <avp name="Subscription-Id-Data" source="var" value="caller_id_number"/>
+            </avp>
+            <avp name="Multiple-Services-Credit-Control">
+              <avp name="Requested-Service-Unit">
+                <avp name="CC-Time" source="var" value="cc_requested_time"/>
+              </avp>
+            </avp>
+          </command>
+        </application>
+      </applications>
     </configuration>
   </section>
   <section name="dialplan" description="Dialplan">
