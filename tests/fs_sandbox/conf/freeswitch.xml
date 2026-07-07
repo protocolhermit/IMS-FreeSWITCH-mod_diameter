@@ -30,6 +30,12 @@
         <param name="password" value="ClueCon"/>
       </settings>
     </configuration>
+    <configuration name="diameter.conf" description="Diameter Integration">
+      <settings>
+        <param name="freediameter-config" value="/tmp/dm_fs/freeDiameter.conf"/>
+        <param name="default-timeout-ms" value="5000"/>
+      </settings>
+    </configuration>
   </section>
   <section name="dialplan" description="Dialplan">
     <context name="default">
