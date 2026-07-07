@@ -8,6 +8,7 @@
         <load module="mod_event_socket"/>
         <load module="mod_commands"/>
         <load module="mod_dptools"/>
+        <load module="mod_dialplan_xml"/>
         <load module="mod_loopback"/>
         <load module="mod_diameter"/>
       </modules>
@@ -50,6 +51,7 @@
               <avp name="Public-Identity" source="var" value="sip_to_uri" mandatory="true"/>
             </avp>
             <avp name="Data-Reference" source="const" value="0" mandatory="true"/>
+            <avp name="Auth-Session-State" source="const" value="1" mandatory="true"/>
           </command>
           <command code="309" name="PNR"/>
         </application>
