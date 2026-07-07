@@ -42,7 +42,14 @@ scenario_faf() {
 	stop_fs; stop_peer
 }
 
-ALL="sh_ok missing_avp faf"
+scenario_ro_ok() {
+	start_peer normal; start_fs
+	call 9002
+	expect_log "DM_TEST ext=9002 result=OK code=2001 cctime=60" "Ro CCR grouped encode/decode"
+	stop_fs; stop_peer
+}
+
+ALL="sh_ok missing_avp faf ro_ok"
 for s in ${*:-$ALL}; do "scenario_$s"; done
 echo "== $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
