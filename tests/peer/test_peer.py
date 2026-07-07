@@ -38,6 +38,8 @@ def handle_sh(app, message):
 def handle_ro(app, message):
     print("Ro request received", flush=True)
     answer = app.generate_answer(message, result_code=E_RESULT_CODE_DIAMETER_SUCCESS)
+    answer.cc_request_type = message.cc_request_type
+    answer.cc_request_number = message.cc_request_number
     answer.multiple_services_credit_control = [
         MultipleServicesCreditControl(
             granted_service_unit=GrantedServiceUnit(cc_time=60),
