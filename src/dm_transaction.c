@@ -169,6 +169,9 @@ void dm_tx_wait(dm_transaction_t *tx, uint32_t timeout_ms)
 	pthread_mutex_unlock(&tx->mu);
 }
 
+/* These accessors must only be called after dm_tx_wait() returns.
+ * dm_tx_wait()'s pthread_mutex_unlock provides the happens-before edge
+ * that makes these lock-free reads safe. */
 const char *dm_tx_result(dm_transaction_t *tx)
 {
 	return tx->result;

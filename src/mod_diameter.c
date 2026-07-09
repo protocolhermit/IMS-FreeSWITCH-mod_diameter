@@ -206,9 +206,19 @@ SWITCH_STANDARD_API(diameter_api_function)
 		}
 		old = globals.cfg;
 		globals.cfg = ncfg;
+		/* unregister old handlers before registering new ones to prevent a
+		 * window where two dispatch handlers are live for the same app id */
+		{
+			dm_application_t *a;
+			for (a = old->apps; a; a = a->next) {
+				if (a->disp_hdl) {
+					fd_disp_unregister(&a->disp_hdl, NULL);
+				}
+			}
+		}
 		dm_server_register(ncfg);
 		switch_thread_rwlock_unlock(globals.cfg_rwlock);
-		dm_config_free(old);            /* unregisters old dispatch handles */
+		dm_config_free(old);            /* disp_hdl already NULLed above; free skips them */
 		stream->write_function(stream, "+OK reloaded\n");
 	} else if (!strcasecmp(argv[0], "request")) {
 		const char *app_name = NULL, *cmd_name = NULL, *uuid = NULL;

@@ -251,7 +251,10 @@ dm_config_t *dm_config_load(void)
 					goto fail;
 				}
 			}
-			/* advertise in CER; must happen before fd_core_start() */
+			/* advertise in CER; must happen before fd_core_start().
+			 * On `diameter reload` (core already running) this harmlessly
+			 * re-advertises an already-supported app — freeDiameter ignores
+			 * the duplicate advertisement. */
 			fd_disp_app_support(app->dict_app, vendor_obj, 1, 0);
 
 			for (cx = switch_xml_child(ax, "command"); cx; cx = cx->next) {

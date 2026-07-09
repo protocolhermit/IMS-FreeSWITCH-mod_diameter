@@ -80,7 +80,21 @@ scenario_pnr() {
 	stop_fs; stop_peer
 }
 
-ALL="sh_ok missing_avp faf ro_ok timeout error_code peer_down pnr"
+scenario_api() {
+	start_peer normal; start_fs
+	# SEND_FAILED path is not tested here — hard to trigger deterministically
+	$FS_CLI -x "diameter request app=Sh command=UDR avp:sip_to_uri=sip:bob@ims.test" > /tmp/dm_fs/api_out.txt 2>&1
+	if grep -q "+OK OK" /tmp/dm_fs/api_out.txt; then PASS=$((PASS+1)); echo "PASS: API request +OK OK";
+	else FAIL=$((FAIL+1)); echo "FAIL: API request (got: $(head -2 /tmp/dm_fs/api_out.txt))"; fi
+	if $FS_CLI -x "diameter reload" | grep -q "+OK reloaded"; then PASS=$((PASS+1)); echo "PASS: API reload";
+	else FAIL=$((FAIL+1)); echo "FAIL: API reload"; fi
+	$FS_CLI -x "diameter request app=Sh command=UDR avp:sip_to_uri=sip:bob@ims.test" > /tmp/dm_fs/api_out2.txt 2>&1
+	if grep -q "+OK OK" /tmp/dm_fs/api_out2.txt; then PASS=$((PASS+1)); echo "PASS: API request after reload";
+	else FAIL=$((FAIL+1)); echo "FAIL: API request after reload"; fi
+	stop_fs; stop_peer
+}
+
+ALL="sh_ok missing_avp faf ro_ok timeout error_code peer_down pnr api"
 for s in ${*:-$ALL}; do "scenario_$s"; done
 echo "== $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

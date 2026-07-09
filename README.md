@@ -95,7 +95,7 @@ Load in `modules.conf.xml`: `<load module="mod_diameter"/>`.
 | `diameter_result` | `OK` \| `TIMEOUT` \| `SEND_FAILED` \| `LOCAL_MISSING_AVP` |
 | `diameter_result_code` | Numeric Result-Code from the answer (e.g. `2001`, `5012`) |
 | `diameter_avp_<Name>` | Top-level AVP value; e.g. `diameter_avp_User-Data` |
-| `diameter_avp_<Parent>_<Child>` | Grouped AVP child; e.g. `diameter_avp_Multiple-Services-Credit-Control_CC-Time` |
+| `diameter_avp_<Parent>_<Child>` | Grouped AVP child; e.g. `diameter_avp_Multiple-Services-Credit-Control_Granted-Service-Unit_CC-Time` |
 | `diameter_avp_<Name>_2`, `_3`, … | Repeated AVP instances |
 | `diameter_error_detail` | Human-readable encode error when result is `LOCAL_MISSING_AVP` |
 
