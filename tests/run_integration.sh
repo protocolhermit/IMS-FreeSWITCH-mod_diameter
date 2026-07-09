@@ -72,7 +72,15 @@ scenario_peer_down() {
 	stop_fs
 }
 
-ALL="sh_ok missing_avp faf ro_ok timeout error_code peer_down"
+scenario_pnr() {
+	start_peer pnr; start_fs
+	sleep 8              # peer sends PNR 6s after start
+	expect_log "fired diameter::request" "inbound PNR fired diameter::request"
+	expect_peer "PNA result 2001" "PNR auto-answered with 2001"
+	stop_fs; stop_peer
+}
+
+ALL="sh_ok missing_avp faf ro_ok timeout error_code peer_down pnr"
 for s in ${*:-$ALL}; do "scenario_$s"; done
 echo "== $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -119,6 +119,53 @@ SWITCH_STANDARD_APP(diameter_request_function)
 	dm_tx_unref(tx);
 }
 
+/* freeDiameter dispatch thread: fire diameter::request, auto-answer 2001 */
+static int dm_server_cb(struct msg **msg, struct avp *avp, struct session *sess,
+						void *opaque, enum disp_action *act)
+{
+	switch_event_t *ev = NULL;
+	struct msg_hdr *hdr = NULL;
+
+	(void)avp; (void)sess; (void)opaque;
+	fd_msg_hdr(*msg, &hdr);
+	if (switch_event_create_subclass(&ev, SWITCH_EVENT_CUSTOM, "diameter::request") == SWITCH_STATUS_SUCCESS) {
+		char buf[32];
+		snprintf(buf, sizeof(buf), "%u", hdr->msg_code);
+		switch_event_add_header_string(ev, SWITCH_STACK_BOTTOM, "DM-Command-Code", buf);
+		snprintf(buf, sizeof(buf), "%u", hdr->msg_appl);
+		switch_event_add_header_string(ev, SWITCH_STACK_BOTTOM, "DM-Application-Id", buf);
+		dm_codec_decode(*msg, ev);
+		switch_event_fire(&ev);
+	}
+	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
+					  "diameter: inbound request app %u cmd %u -> fired diameter::request\n",
+					  hdr->msg_appl, hdr->msg_code);
+
+	if (fd_msg_new_answer_from_req(fd_g_config->cnf_dict, msg, 0) != 0) {
+		fd_msg_free(*msg);
+		*msg = NULL;
+		*act = DISP_ACT_CONT;
+		return 0;
+	}
+	fd_msg_rescode_set(*msg, "DIAMETER_SUCCESS", NULL, NULL, 1);
+	*act = DISP_ACT_SEND;
+	return 0;
+}
+
+static void dm_server_register(dm_config_t *cfg)
+{
+	dm_application_t *a;
+	for (a = cfg->apps; a; a = a->next) {
+		struct disp_when when;
+		memset(&when, 0, sizeof(when));
+		when.app = a->dict_app;
+		if (fd_disp_register(dm_server_cb, DISP_HOW_APPID, &when, NULL, &a->disp_hdl) != 0) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "diameter: cannot register dispatch for app %s\n", a->name);
+		}
+	}
+}
+
 SWITCH_MODULE_LOAD_FUNCTION(mod_diameter_load)
 {
 	char *fdconf;
@@ -155,6 +202,7 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_diameter_load)
 		fd_core_wait_shutdown_complete();
 		return SWITCH_STATUS_GENERR;
 	}
+	dm_server_register(globals.cfg);
 	if (fd_core_start() != 0) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "diameter: fd_core_start failed\n");
 		fd_core_shutdown();
