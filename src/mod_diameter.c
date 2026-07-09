@@ -127,7 +127,10 @@ static int dm_server_cb(struct msg **msg, struct avp *avp, struct session *sess,
 	struct msg_hdr *hdr = NULL;
 
 	(void)avp; (void)sess; (void)opaque;
-	fd_msg_hdr(*msg, &hdr);
+	if (fd_msg_hdr(*msg, &hdr) != 0 || !hdr) {
+		*act = DISP_ACT_CONT;
+		return 0;
+	}
 	if (switch_event_create_subclass(&ev, SWITCH_EVENT_CUSTOM, "diameter::request") == SWITCH_STATUS_SUCCESS) {
 		char buf[32];
 		snprintf(buf, sizeof(buf), "%u", hdr->msg_code);
