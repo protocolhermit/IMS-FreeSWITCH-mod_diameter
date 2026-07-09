@@ -8,11 +8,13 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 PASS=0; FAIL=0; PEER_PID=""
 
 start_peer() { "$DIR/peer/venv/bin/python" "$DIR/peer/test_peer.py" "$1" >"$PEER_LOG" 2>&1 & PEER_PID=$!; sleep 2; }
-stop_peer()  { [ -n "$PEER_PID" ] && kill "$PEER_PID" 2>/dev/null; wait "$PEER_PID" 2>/dev/null; PEER_PID=""; }
+# SIGTERM then SIGKILL: python-diameter's non-daemon worker threads often
+# ignore the first TERM and would block `wait` for minutes.
+stop_peer()  { [ -n "$PEER_PID" ] && { kill "$PEER_PID" 2>/dev/null; sleep 2; kill -9 "$PEER_PID" 2>/dev/null; }; wait "$PEER_PID" 2>/dev/null; PEER_PID=""; }
 start_fs()   { rm -rf /tmp/dm_fs/log; "$DIR/fs_sandbox/start_fs.sh"; local i;
                for i in $(seq 1 30); do $FS_CLI -x "status" 2>/dev/null | grep -q UP && break; sleep 1; done;
                sleep 4; }   # extra seconds for the Diameter peer connection
-stop_fs()    { $FS_CLI -x "fsctl shutdown now" >/dev/null 2>&1; sleep 2; }
+stop_fs()    { $FS_CLI -x "fsctl shutdown now" >/dev/null 2>&1; sleep 3; }
 call()       { $FS_CLI -x "originate loopback/$1/default &park()" >/dev/null 2>&1; sleep "${2:-2}"; $FS_CLI -x "hupall" >/dev/null 2>&1; sleep 1; }
 expect_log()  { if grep -qE "$1" "$LOG"; then PASS=$((PASS+1)); echo "PASS: $2";
                 else FAIL=$((FAIL+1)); echo "FAIL: $2 (missing: $1)"; fi; }
@@ -49,7 +51,28 @@ scenario_ro_ok() {
 	stop_fs; stop_peer
 }
 
-ALL="sh_ok missing_avp faf ro_ok"
+scenario_timeout() {
+	start_peer silent; start_fs
+	call 9001 8
+	expect_log "DM_TEST ext=9001 result=TIMEOUT" "silent peer -> TIMEOUT"
+	stop_fs; stop_peer
+}
+
+scenario_error_code() {
+	start_peer error; start_fs
+	call 9001
+	expect_log "DM_TEST ext=9001 result=OK code=5012" "Diameter error answer -> OK + code"
+	stop_fs; stop_peer
+}
+
+scenario_peer_down() {
+	start_fs
+	call 9001 8
+	expect_log "DM_TEST ext=9001 result=(TIMEOUT|OK code=3002)" "no peer -> TIMEOUT or local 3002"
+	stop_fs
+}
+
+ALL="sh_ok missing_avp faf ro_ok timeout error_code peer_down"
 for s in ${*:-$ALL}; do "scenario_$s"; done
 echo "== $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
