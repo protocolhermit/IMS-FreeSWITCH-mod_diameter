@@ -1,0 +1,363 @@
+#include <switch.h>
+#include <freeDiameter/freeDiameter-host.h>
+#include <freeDiameter/libfdcore.h>
+#include <dlfcn.h>
+#include "dm_config.h"
+#include "dm_codec.h"
+#include "dm_transaction.h"
+
+SWITCH_MODULE_LOAD_FUNCTION(mod_diameter_load);
+SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_diameter_shutdown);
+SWITCH_MODULE_DEFINITION(mod_diameter, mod_diameter_load, mod_diameter_shutdown, NULL);
+
+static struct {
+	int fd_started;
+	dm_config_t *cfg;
+	switch_thread_rwlock_t *cfg_rwlock;
+} globals;
+
+/* Reads only the freediameter-config setting; full config parsing arrives with dm_config. */
+static char *dm_fdconf_path(switch_memory_pool_t *pool)
+{
+	switch_xml_t cfg, xml, settings, param;
+	char *path = NULL;
+
+	if (!(xml = switch_xml_open_cfg("diameter.conf", &cfg, NULL))) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "diameter: cannot open diameter.conf\n");
+		return NULL;
+	}
+	if ((settings = switch_xml_child(cfg, "settings"))) {
+		for (param = switch_xml_child(settings, "param"); param; param = param->next) {
+			const char *name = switch_xml_attr_soft(param, "name");
+			const char *val = switch_xml_attr_soft(param, "value");
+			if (!strcasecmp(name, "freediameter-config")) {
+				path = switch_core_strdup(pool, val);
+			}
+		}
+	}
+	switch_xml_free(xml);
+	return path;
+}
+
+static void parse_kv(char *str, const char **app, const char **cmd, uint32_t *timeout, int *faf)
+{
+	char *argv[8] = { 0 };
+	int argc = switch_separate_string(str, ' ', argv, (sizeof(argv) / sizeof(argv[0])));
+	int i;
+
+	for (i = 0; i < argc; i++) {
+		char *eq = strchr(argv[i], '=');
+		if (!eq) continue;
+		*eq++ = '\0';
+		if (!strcasecmp(argv[i], "app")) *app = eq;
+		else if (!strcasecmp(argv[i], "command")) *cmd = eq;
+		else if (!strcasecmp(argv[i], "timeout")) *timeout = (uint32_t)strtoul(eq, NULL, 10);
+		else if (!strcasecmp(argv[i], "fire-and-forget")) *faf = switch_true(eq);
+	}
+}
+
+SWITCH_STANDARD_APP(diameter_request_function)
+{
+	switch_channel_t *channel = switch_core_session_get_channel(session);
+	char *mydata;
+	const char *app_name = NULL, *cmd_name = NULL;
+	uint32_t timeout = 0;
+	int faf = 0;
+	dm_application_t *app;
+	dm_command_t *cmd;
+	struct msg *m = NULL;
+	char *err = NULL;
+	dm_transaction_t *tx;
+
+	if (zstr(data)) {
+		switch_channel_set_variable(channel, "diameter_result", "LOCAL_MISSING_AVP");
+		switch_channel_set_variable(channel, "diameter_error_detail", "usage: app=<name> command=<name>");
+		return;
+	}
+	mydata = switch_core_session_strdup(session, data);
+	parse_kv(mydata, &app_name, &cmd_name, &timeout, &faf);
+
+	switch_thread_rwlock_rdlock(globals.cfg_rwlock);
+	app = app_name ? dm_config_find_app(globals.cfg, app_name) : NULL;
+	cmd = (app && cmd_name) ? dm_config_find_cmd(app, cmd_name) : NULL;
+	if (!app || !cmd) {
+		switch_thread_rwlock_unlock(globals.cfg_rwlock);
+		switch_channel_set_variable(channel, "diameter_result", "LOCAL_MISSING_AVP");
+		switch_channel_set_variable(channel, "diameter_error_detail", "unknown app/command");
+		return;
+	}
+	if (!timeout) timeout = globals.cfg->default_timeout_ms;
+
+	if (dm_codec_encode(globals.cfg, app, cmd, channel, NULL, &m, &err) != SWITCH_STATUS_SUCCESS) {
+		switch_thread_rwlock_unlock(globals.cfg_rwlock);
+		switch_channel_set_variable(channel, "diameter_result", "LOCAL_MISSING_AVP");
+		if (err) {
+			switch_channel_set_variable(channel, "diameter_error_detail", err);
+			free(err);
+		}
+		return;
+	}
+	tx = dm_tx_send(&m, timeout, faf, switch_core_session_get_uuid(session), app->name, cmd->name);
+	switch_thread_rwlock_unlock(globals.cfg_rwlock);   /* templates not needed past encode */
+
+	if (faf) return;                                   /* results only via diameter::answer event */
+
+	dm_tx_wait(tx, timeout);
+	switch_channel_set_variable(channel, "diameter_result", dm_tx_result(tx));
+	if (dm_tx_decoded(tx)) {
+		switch_event_header_t *h;
+		const char *rc = switch_event_get_header(dm_tx_decoded(tx), "DM-Result-Code");
+		if (rc) switch_channel_set_variable(channel, "diameter_result_code", rc);
+		for (h = dm_tx_decoded(tx)->headers; h; h = h->next) {
+			if (!strncmp(h->name, "AVP-", 4)) {
+				char varname[600];
+				switch_snprintf(varname, sizeof(varname), "diameter_avp_%s", h->name + 4);
+				switch_channel_set_variable(channel, varname, h->value);
+			}
+		}
+	}
+	dm_tx_unref(tx);
+}
+
+/* freeDiameter dispatch thread: fire diameter::request, auto-answer 2001 */
+static int dm_server_cb(struct msg **msg, struct avp *avp, struct session *sess,
+						void *opaque, enum disp_action *act)
+{
+	switch_event_t *ev = NULL;
+	struct msg_hdr *hdr = NULL;
+
+	(void)avp; (void)sess; (void)opaque;
+	if (fd_msg_hdr(*msg, &hdr) != 0 || !hdr) {
+		*act = DISP_ACT_CONT;
+		return 0;
+	}
+	if (switch_event_create_subclass(&ev, SWITCH_EVENT_CUSTOM, "diameter::request") == SWITCH_STATUS_SUCCESS) {
+		char buf[32];
+		snprintf(buf, sizeof(buf), "%u", hdr->msg_code);
+		switch_event_add_header_string(ev, SWITCH_STACK_BOTTOM, "DM-Command-Code", buf);
+		snprintf(buf, sizeof(buf), "%u", hdr->msg_appl);
+		switch_event_add_header_string(ev, SWITCH_STACK_BOTTOM, "DM-Application-Id", buf);
+		dm_codec_decode(*msg, ev);
+		switch_event_fire(&ev);
+	}
+	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
+					  "diameter: inbound request app %u cmd %u -> fired diameter::request\n",
+					  hdr->msg_appl, hdr->msg_code);
+
+	if (fd_msg_new_answer_from_req(fd_g_config->cnf_dict, msg, 0) != 0) {
+		fd_msg_free(*msg);
+		*msg = NULL;
+		*act = DISP_ACT_CONT;
+		return 0;
+	}
+	fd_msg_rescode_set(*msg, "DIAMETER_SUCCESS", NULL, NULL, 1);
+	*act = DISP_ACT_SEND;
+	return 0;
+}
+
+static void dm_server_register(dm_config_t *cfg)
+{
+	dm_application_t *a;
+	for (a = cfg->apps; a; a = a->next) {
+		struct disp_when when;
+		memset(&when, 0, sizeof(when));
+		when.app = a->dict_app;
+		if (fd_disp_register(dm_server_cb, DISP_HOW_APPID, &when, NULL, &a->disp_hdl) != 0) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "diameter: cannot register dispatch for app %s\n", a->name);
+		}
+	}
+}
+
+SWITCH_STANDARD_API(diameter_api_function)
+{
+	char *mydata, *argv[24] = { 0 };
+	int argc;
+
+	if (zstr(cmd)) {
+		stream->write_function(stream, "-ERR usage: diameter status|reload|request ...\n");
+		return SWITCH_STATUS_SUCCESS;
+	}
+	mydata = strdup(cmd);
+	argc = switch_separate_string(mydata, ' ', argv, (sizeof(argv) / sizeof(argv[0])));
+
+	if (!strcasecmp(argv[0], "status")) {
+		dm_application_t *a;
+		switch_thread_rwlock_rdlock(globals.cfg_rwlock);
+		stream->write_function(stream, "freeDiameter: %s (identity %s)\n",
+							   globals.fd_started ? "running" : "stopped", fd_g_config->cnf_diamid);
+		for (a = globals.cfg->apps; a; a = a->next) {
+			dm_command_t *m;
+			stream->write_function(stream, "application %s (id %u, dest-realm %s):", a->name, a->id, a->dest_realm);
+			for (m = a->commands; m; m = m->next) {
+				stream->write_function(stream, " %s(%u)", m->name, m->code);
+			}
+			stream->write_function(stream, "\n");
+		}
+		switch_thread_rwlock_unlock(globals.cfg_rwlock);
+	} else if (!strcasecmp(argv[0], "reload")) {
+		dm_config_t *ncfg = NULL, *old;
+		switch_thread_rwlock_wrlock(globals.cfg_rwlock);
+		ncfg = dm_config_load();
+		if (!ncfg) {
+			switch_thread_rwlock_unlock(globals.cfg_rwlock);
+			stream->write_function(stream, "-ERR reload failed, kept previous config\n");
+			goto done;
+		}
+		old = globals.cfg;
+		globals.cfg = ncfg;
+		/* unregister old handlers before registering new ones to prevent a
+		 * window where two dispatch handlers are live for the same app id */
+		{
+			dm_application_t *a;
+			for (a = old->apps; a; a = a->next) {
+				if (a->disp_hdl) {
+					fd_disp_unregister(&a->disp_hdl, NULL);
+				}
+			}
+		}
+		dm_server_register(ncfg);
+		switch_thread_rwlock_unlock(globals.cfg_rwlock);
+		dm_config_free(old);            /* disp_hdl already NULLed above; free skips them */
+		stream->write_function(stream, "+OK reloaded\n");
+	} else if (!strcasecmp(argv[0], "request")) {
+		const char *app_name = NULL, *cmd_name = NULL, *uuid = NULL;
+		uint32_t timeout = 0;
+		switch_event_t *overrides = NULL;
+		switch_core_session_t *psession = NULL;
+		switch_channel_t *channel = NULL;
+		dm_application_t *app;
+		dm_command_t *dcmd;
+		struct msg *m = NULL;
+		char *err = NULL;
+		dm_transaction_t *tx;
+		int i;
+
+		switch_event_create_plain(&overrides, SWITCH_EVENT_CHANNEL_DATA);
+		for (i = 1; i < argc; i++) {
+			char *eq = strchr(argv[i], '=');
+			if (!eq) continue;
+			*eq++ = '\0';
+			if (!strcasecmp(argv[i], "app")) app_name = eq;
+			else if (!strcasecmp(argv[i], "command")) cmd_name = eq;
+			else if (!strcasecmp(argv[i], "uuid")) uuid = eq;
+			else if (!strcasecmp(argv[i], "timeout")) timeout = (uint32_t)strtoul(eq, NULL, 10);
+			else if (!strncasecmp(argv[i], "avp:", 4)) {
+				switch_event_add_header_string(overrides, SWITCH_STACK_BOTTOM, argv[i] + 4, eq);
+			}
+		}
+		if (uuid && (psession = switch_core_session_locate(uuid))) {
+			channel = switch_core_session_get_channel(psession);
+		}
+
+		switch_thread_rwlock_rdlock(globals.cfg_rwlock);
+		app = app_name ? dm_config_find_app(globals.cfg, app_name) : NULL;
+		dcmd = (app && cmd_name) ? dm_config_find_cmd(app, cmd_name) : NULL;
+		if (!app || !dcmd) {
+			switch_thread_rwlock_unlock(globals.cfg_rwlock);
+			stream->write_function(stream, "-ERR unknown app/command\n");
+			goto req_done;
+		}
+		if (!timeout) timeout = globals.cfg->default_timeout_ms;
+		if (dm_codec_encode(globals.cfg, app, dcmd, channel, overrides, &m, &err) != SWITCH_STATUS_SUCCESS) {
+			switch_thread_rwlock_unlock(globals.cfg_rwlock);
+			stream->write_function(stream, "-ERR LOCAL_MISSING_AVP %s\n", err ? err : "");
+			switch_safe_free(err);
+			goto req_done;
+		}
+		tx = dm_tx_send(&m, timeout, 0, uuid, app->name, dcmd->name);
+		switch_thread_rwlock_unlock(globals.cfg_rwlock);
+		dm_tx_wait(tx, timeout);
+		stream->write_function(stream, "+OK %s", dm_tx_result(tx));
+		if (dm_tx_decoded(tx)) {
+			switch_event_header_t *h;
+			for (h = dm_tx_decoded(tx)->headers; h; h = h->next) {
+				stream->write_function(stream, "\n%s: %s", h->name, h->value);
+			}
+		}
+		stream->write_function(stream, "\n");
+		dm_tx_unref(tx);
+req_done:
+		if (psession) switch_core_session_rwunlock(psession);
+		switch_event_destroy(&overrides);
+	} else {
+		stream->write_function(stream, "-ERR usage: diameter status|reload|request ...\n");
+	}
+done:
+	switch_safe_free(mydata);
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_MODULE_LOAD_FUNCTION(mod_diameter_load)
+{
+	char *fdconf;
+	switch_application_interface_t *app_interface;
+	switch_api_interface_t *api_interface;
+
+	*module_interface = switch_loadable_module_create_module_interface(pool, modname);
+	memset(&globals, 0, sizeof(globals));
+
+	if (!(fdconf = dm_fdconf_path(pool))) {
+		return SWITCH_STATUS_GENERR;
+	}
+
+	/* FreeSWITCH dlopen()s mod_diameter.so (and the libfdcore/libfdproto it links)
+	 * RTLD_LOCAL. freeDiameter's dictionary .fdx extensions are unlinked plugins
+	 * that resolve their fd_* symbols against the process-wide global scope, so
+	 * without this they fail to dlopen with EINVAL. Re-dlopen with RTLD_GLOBAL to
+	 * promote the already-loaded libs into that scope before touching fd_core. */
+	dlopen("libfdproto.so.6", RTLD_NOW | RTLD_GLOBAL);
+	dlopen("libfdcore.so.6", RTLD_NOW | RTLD_GLOBAL);
+
+	if (fd_core_initialize() != 0) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "diameter: fd_core_initialize failed\n");
+		return SWITCH_STATUS_GENERR;
+	}
+	if (fd_core_parseconf(fdconf) != 0) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "diameter: fd_core_parseconf(%s) failed\n", fdconf);
+		fd_core_shutdown();
+		fd_core_wait_shutdown_complete();
+		return SWITCH_STATUS_GENERR;
+	}
+	switch_thread_rwlock_create(&globals.cfg_rwlock, pool);
+	if (!(globals.cfg = dm_config_load())) {
+		fd_core_shutdown();
+		fd_core_wait_shutdown_complete();
+		return SWITCH_STATUS_GENERR;
+	}
+	dm_server_register(globals.cfg);
+	if (fd_core_start() != 0) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "diameter: fd_core_start failed\n");
+		fd_core_shutdown();
+		fd_core_wait_shutdown_complete();
+		return SWITCH_STATUS_GENERR;
+	}
+	globals.fd_started = 1;
+	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
+					  "diameter: freeDiameter core started (identity %s)\n", fd_g_config->cnf_diamid);
+
+	switch_event_reserve_subclass("diameter::answer");
+	switch_event_reserve_subclass("diameter::request");
+	SWITCH_ADD_APP(app_interface, "diameter_request", "Send a Diameter request",
+				   "Send a Diameter request built from diameter.conf templates and channel variables",
+				   diameter_request_function,
+				   "app=<name> command=<name> [timeout=<ms>] [fire-and-forget=true]", SAF_SUPPORT_NOMEDIA);
+	SWITCH_ADD_API(api_interface, "diameter", "Diameter API",
+				   diameter_api_function, "status|reload|request app=<A> command=<C> [uuid=<u>] [avp:<var>=<val>]");
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_diameter_shutdown)
+{
+	if (globals.fd_started) {
+		fd_core_shutdown();
+		fd_core_wait_shutdown_complete();
+	}
+	dm_config_free(globals.cfg);
+	globals.cfg = NULL;
+	switch_event_free_subclass("diameter::answer");
+	switch_event_free_subclass("diameter::request");
+	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "diameter: shutdown complete\n");
+	return SWITCH_STATUS_SUCCESS;
+}

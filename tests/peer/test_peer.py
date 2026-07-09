@@ -1,0 +1,89 @@
+"""Scripted HSS/OCS test peer for mod_diameter integration tests.
+
+Usage: test_peer.py [normal|silent|error|pnr]
+"""
+import logging
+import signal
+import sys
+import threading
+import time
+
+from diameter.message.constants import (
+    APP_3GPP_SH, APP_DIAMETER_CREDIT_CONTROL_APPLICATION,
+    E_RESULT_CODE_DIAMETER_SUCCESS, VENDOR_TGPP)
+from diameter.message.avp.grouped import (
+    GrantedServiceUnit, MultipleServicesCreditControl, UserIdentity)
+from diameter.message.commands.push_notification import PushNotificationRequest
+from diameter.node import Node
+from diameter.node.application import SimpleThreadingApplication
+
+logging.basicConfig(level=logging.INFO)
+MODE = sys.argv[1] if len(sys.argv) > 1 else "normal"
+
+SH_USER_DATA = (b"<Sh-Data><RepositoryData><ServiceIndication>mmtel"
+                b"</ServiceIndication></RepositoryData></Sh-Data>")
+
+
+def handle_sh(app, message):
+    print("Sh request received", flush=True)
+    if MODE == "silent":
+        return None                          # let the client time out
+    if MODE == "error":
+        return app.generate_answer(message, result_code=5012)
+    answer = app.generate_answer(message, result_code=E_RESULT_CODE_DIAMETER_SUCCESS)
+    answer.user_data = SH_USER_DATA
+    return answer
+
+
+def handle_ro(app, message):
+    print("Ro request received", flush=True)
+    answer = app.generate_answer(message, result_code=E_RESULT_CODE_DIAMETER_SUCCESS)
+    answer.cc_request_type = message.cc_request_type
+    answer.cc_request_number = message.cc_request_number
+    answer.multiple_services_credit_control = [
+        MultipleServicesCreditControl(
+            granted_service_unit=GrantedServiceUnit(cc_time=60),
+            result_code=E_RESULT_CODE_DIAMETER_SUCCESS),
+        MultipleServicesCreditControl(
+            granted_service_unit=GrantedServiceUnit(cc_time=30),
+            result_code=E_RESULT_CODE_DIAMETER_SUCCESS),
+    ]
+    return answer
+
+
+node = Node("hss.mmtel.test", "mmtel.test", ip_addresses=["127.0.0.1"],
+            tcp_port=3868, vendor_ids=[VENDOR_TGPP])
+fs_peer = node.add_peer("aaa://fs.mmtel.test", "mmtel.test")
+sh_app = SimpleThreadingApplication(APP_3GPP_SH, is_auth_application=True,
+                                    request_handler=handle_sh)
+ro_app = SimpleThreadingApplication(APP_DIAMETER_CREDIT_CONTROL_APPLICATION,
+                                    is_auth_application=True,
+                                    request_handler=handle_ro)
+node.add_application(sh_app, [fs_peer])
+node.add_application(ro_app, [fs_peer])
+node.start()
+print(f"test peer up, mode={MODE}", flush=True)
+
+
+def send_pnr():
+    time.sleep(6)                            # wait for FS to connect
+    req = PushNotificationRequest()
+    req.session_id = f"hss.mmtel.test;{int(time.time())};0"
+    req.origin_host = b"hss.mmtel.test"
+    req.origin_realm = b"mmtel.test"
+    req.destination_host = b"fs.mmtel.test"
+    req.destination_realm = b"mmtel.test"
+    req.user_identity = UserIdentity(public_identity="sip:alice@ims.test")
+    req.user_data = SH_USER_DATA
+    try:
+        ans = sh_app.send_request(req, timeout=10)
+        print(f"PNA result {ans.result_code}", flush=True)
+    except Exception as exc:
+        print(f"PNR failed: {exc}", flush=True)
+
+
+if MODE == "pnr":
+    threading.Thread(target=send_pnr, daemon=True).start()
+
+signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+signal.pause()

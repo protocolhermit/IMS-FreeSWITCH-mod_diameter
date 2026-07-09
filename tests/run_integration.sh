@@ -1,0 +1,100 @@
+#!/bin/bash
+# Integration suite for mod_diameter. Usage: run_integration.sh [scenario ...]
+set -u
+FS_CLI=/usr/local/freeswitch/bin/fs_cli
+LOG=/tmp/dm_fs/log/freeswitch.log
+PEER_LOG=/tmp/dm_fs/peer.log
+DIR="$(cd "$(dirname "$0")" && pwd)"
+PASS=0; FAIL=0; PEER_PID=""
+
+start_peer() { "$DIR/peer/venv/bin/python" "$DIR/peer/test_peer.py" "$1" >"$PEER_LOG" 2>&1 & PEER_PID=$!; sleep 2; }
+# SIGTERM then SIGKILL: python-diameter's non-daemon worker threads often
+# ignore the first TERM and would block `wait` for minutes.
+stop_peer()  { [ -n "$PEER_PID" ] && { kill "$PEER_PID" 2>/dev/null; sleep 2; kill -9 "$PEER_PID" 2>/dev/null; }; wait "$PEER_PID" 2>/dev/null; PEER_PID=""; }
+start_fs()   { rm -rf /tmp/dm_fs/log; "$DIR/fs_sandbox/start_fs.sh"; local i;
+               for i in $(seq 1 30); do $FS_CLI -x "status" 2>/dev/null | grep -q UP && break; sleep 1; done;
+               sleep 4; }   # extra seconds for the Diameter peer connection
+stop_fs()    { $FS_CLI -x "fsctl shutdown now" >/dev/null 2>&1; sleep 3; }
+call()       { $FS_CLI -x "originate loopback/$1/default &park()" >/dev/null 2>&1; sleep "${2:-2}"; $FS_CLI -x "hupall" >/dev/null 2>&1; sleep 1; }
+expect_log()  { if grep -qE "$1" "$LOG"; then PASS=$((PASS+1)); echo "PASS: $2";
+                else FAIL=$((FAIL+1)); echo "FAIL: $2 (missing: $1)"; fi; }
+expect_peer() { if grep -qE "$1" "$PEER_LOG"; then PASS=$((PASS+1)); echo "PASS: $2";
+                else FAIL=$((FAIL+1)); echo "FAIL: $2 (missing: $1)"; fi; }
+
+scenario_sh_ok() {
+	start_peer normal; start_fs
+	call 9001
+	expect_log "DM_TEST ext=9001 result=OK code=2001" "Sh UDR happy path"
+	expect_log "ServiceIndication" "Sh User-Data payload decoded"
+	stop_fs; stop_peer
+}
+
+scenario_missing_avp() {
+	start_peer normal; start_fs
+	call 9003
+	expect_log "DM_TEST ext=9003 result=LOCAL_MISSING_AVP detail=Public-Identity" "missing mandatory AVP"
+	stop_fs; stop_peer
+}
+
+scenario_faf() {
+	start_peer normal; start_fs
+	call 9004 5
+	expect_log "DM_TEST ext=9004 dispatched" "fire-and-forget returns immediately"
+	expect_log "diameter: Sh UDR -> OK \(event fired\)" "fire-and-forget answer event fired"
+	stop_fs; stop_peer
+}
+
+scenario_ro_ok() {
+	start_peer normal; start_fs
+	call 9002
+	expect_log "DM_TEST ext=9002 result=OK code=2001 cctime=60" "Ro CCR grouped encode/decode"
+	stop_fs; stop_peer
+}
+
+scenario_timeout() {
+	start_peer silent; start_fs
+	call 9001 8
+	expect_log "DM_TEST ext=9001 result=TIMEOUT" "silent peer -> TIMEOUT"
+	stop_fs; stop_peer
+}
+
+scenario_error_code() {
+	start_peer error; start_fs
+	call 9001
+	expect_log "DM_TEST ext=9001 result=OK code=5012" "Diameter error answer -> OK + code"
+	stop_fs; stop_peer
+}
+
+scenario_peer_down() {
+	start_fs
+	call 9001 8
+	expect_log "DM_TEST ext=9001 result=(TIMEOUT|OK code=3002)" "no peer -> TIMEOUT or local 3002"
+	stop_fs
+}
+
+scenario_pnr() {
+	start_peer pnr; start_fs
+	sleep 8              # peer sends PNR 6s after start
+	expect_log "fired diameter::request" "inbound PNR fired diameter::request"
+	expect_peer "PNA result 2001" "PNR auto-answered with 2001"
+	stop_fs; stop_peer
+}
+
+scenario_api() {
+	start_peer normal; start_fs
+	# SEND_FAILED path is not tested here — hard to trigger deterministically
+	$FS_CLI -x "diameter request app=Sh command=UDR avp:sip_to_uri=sip:bob@ims.test" > /tmp/dm_fs/api_out.txt 2>&1
+	if grep -q "+OK OK" /tmp/dm_fs/api_out.txt; then PASS=$((PASS+1)); echo "PASS: API request +OK OK";
+	else FAIL=$((FAIL+1)); echo "FAIL: API request (got: $(head -2 /tmp/dm_fs/api_out.txt))"; fi
+	if $FS_CLI -x "diameter reload" | grep -q "+OK reloaded"; then PASS=$((PASS+1)); echo "PASS: API reload";
+	else FAIL=$((FAIL+1)); echo "FAIL: API reload"; fi
+	$FS_CLI -x "diameter request app=Sh command=UDR avp:sip_to_uri=sip:bob@ims.test" > /tmp/dm_fs/api_out2.txt 2>&1
+	if grep -q "+OK OK" /tmp/dm_fs/api_out2.txt; then PASS=$((PASS+1)); echo "PASS: API request after reload";
+	else FAIL=$((FAIL+1)); echo "FAIL: API request after reload"; fi
+	stop_fs; stop_peer
+}
+
+ALL="sh_ok missing_avp faf ro_ok timeout error_code peer_down pnr api"
+for s in ${*:-$ALL}; do "scenario_$s"; done
+echo "== $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

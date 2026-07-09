@@ -1,0 +1,115 @@
+<?xml version="1.0"?>
+<document type="freeswitch/xml">
+  <section name="configuration" description="Configuration">
+    <configuration name="modules.conf" description="Modules">
+      <modules>
+        <load module="mod_console"/>
+        <load module="mod_logfile"/>
+        <load module="mod_event_socket"/>
+        <load module="mod_commands"/>
+        <load module="mod_dptools"/>
+        <load module="mod_dialplan_xml"/>
+        <load module="mod_loopback"/>
+        <load module="mod_diameter"/>
+      </modules>
+    </configuration>
+    <configuration name="console.conf" description="Console Logger">
+      <mappings><map name="all" value="console,debug,info,notice,warning,err,crit,alert"/></mappings>
+    </configuration>
+    <configuration name="logfile.conf" description="File Logging">
+      <profiles>
+        <profile name="default">
+          <settings><param name="rollover" value="10485760"/></settings>
+          <mappings><map name="all" value="debug,info,notice,warning,err,crit,alert"/></mappings>
+        </profile>
+      </profiles>
+    </configuration>
+    <configuration name="event_socket.conf" description="Socket Client">
+      <settings>
+        <param name="listen-ip" value="127.0.0.1"/>
+        <param name="listen-port" value="8021"/>
+        <param name="password" value="ClueCon"/>
+      </settings>
+    </configuration>
+    <configuration name="diameter.conf" description="Diameter Integration">
+      <settings>
+        <param name="freediameter-config" value="/tmp/dm_fs/freeDiameter.conf"/>
+        <param name="default-timeout-ms" value="5000"/>
+      </settings>
+      <dictionary>
+        <define name="User-Identity"   code="700" vendor-id="10415" base-type="grouped"/>
+        <define name="MSISDN"          code="701" vendor-id="10415" base-type="octetstring"/>
+        <define name="User-Data"       code="606" vendor-id="10415" base-type="octetstring"/>
+        <define name="Sh-User-Data"    code="702" vendor-id="10415" base-type="octetstring"/>
+        <define name="Data-Reference"  code="703" vendor-id="10415" base-type="integer32"/>
+        <define name="Public-Identity" code="601" vendor-id="10415" base-type="octetstring"/>
+      </dictionary>
+      <applications>
+        <application id="16777217" name="Sh" vendor-id="10415" dest-realm="mmtel.test">
+          <command code="306" name="UDR">
+            <avp name="User-Identity" mandatory="true">
+              <avp name="Public-Identity" source="var" value="sip_to_uri" mandatory="true"/>
+            </avp>
+            <avp name="Data-Reference" source="const" value="0" mandatory="true"/>
+            <avp name="Auth-Session-State" source="const" value="1" mandatory="true"/>
+          </command>
+          <command code="309" name="PNR"/>
+        </application>
+        <application id="4" name="Ro" dest-realm="mmtel.test">
+          <command code="272" name="CCR">
+            <avp name="Service-Context-Id" source="const" value="32260@3gpp.org" mandatory="true"/>
+            <avp name="CC-Request-Type" source="var" value="cc_request_type" mandatory="true"/>
+            <avp name="CC-Request-Number" source="var" value="cc_request_number" mandatory="true"/>
+            <avp name="Subscription-Id">
+              <avp name="Subscription-Id-Type" source="const" value="0"/>
+              <avp name="Subscription-Id-Data" source="var" value="caller_id_number"/>
+            </avp>
+            <avp name="Multiple-Services-Credit-Control">
+              <avp name="Requested-Service-Unit">
+                <avp name="CC-Time" source="var" value="cc_requested_time"/>
+              </avp>
+            </avp>
+          </command>
+        </application>
+      </applications>
+    </configuration>
+  </section>
+  <section name="dialplan" description="Dialplan">
+    <context name="default">
+      <extension name="sh_udr">
+        <condition field="destination_number" expression="^9001$">
+          <action application="answer"/>
+          <action application="set" data="sip_to_uri=sip:alice@ims.test"/>
+          <action application="diameter_request" data="app=Sh command=UDR"/>
+          <action application="log" data="NOTICE DM_TEST ext=9001 result=${diameter_result} code=${diameter_result_code} data=${diameter_avp_User-Data}"/>
+        </condition>
+      </extension>
+      <extension name="ro_ccr">
+        <condition field="destination_number" expression="^9002$">
+          <action application="answer"/>
+          <action application="set" data="cc_request_type=1"/>
+          <action application="set" data="cc_request_number=0"/>
+          <action application="set" data="cc_requested_time=30"/>
+          <action application="diameter_request" data="app=Ro command=CCR"/>
+          <action application="log" data="NOTICE DM_TEST ext=9002 result=${diameter_result} code=${diameter_result_code} cctime=${diameter_avp_Multiple-Services-Credit-Control_Granted-Service-Unit_CC-Time}"/>
+        </condition>
+      </extension>
+      <extension name="sh_missing_var">
+        <condition field="destination_number" expression="^9003$">
+          <action application="answer"/>
+          <action application="diameter_request" data="app=Sh command=UDR"/>
+          <action application="log" data="NOTICE DM_TEST ext=9003 result=${diameter_result} detail=${diameter_error_detail}"/>
+        </condition>
+      </extension>
+      <extension name="sh_faf">
+        <condition field="destination_number" expression="^9004$">
+          <action application="answer"/>
+          <action application="set" data="sip_to_uri=sip:alice@ims.test"/>
+          <action application="diameter_request" data="app=Sh command=UDR fire-and-forget=true"/>
+          <action application="log" data="NOTICE DM_TEST ext=9004 dispatched"/>
+          <action application="sleep" data="3000"/>
+        </condition>
+      </extension>
+    </context>
+  </section>
+</document>

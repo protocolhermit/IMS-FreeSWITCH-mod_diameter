@@ -1,0 +1,343 @@
+#include "dm_config.h"
+
+static int str_to_basetype(const char *s, enum dict_avp_basetype *out)
+{
+	if (!strcasecmp(s, "octetstring")) *out = AVP_TYPE_OCTETSTRING;
+	else if (!strcasecmp(s, "integer32")) *out = AVP_TYPE_INTEGER32;
+	else if (!strcasecmp(s, "integer64")) *out = AVP_TYPE_INTEGER64;
+	else if (!strcasecmp(s, "unsigned32")) *out = AVP_TYPE_UNSIGNED32;
+	else if (!strcasecmp(s, "unsigned64")) *out = AVP_TYPE_UNSIGNED64;
+	else if (!strcasecmp(s, "float32")) *out = AVP_TYPE_FLOAT32;
+	else if (!strcasecmp(s, "float64")) *out = AVP_TYPE_FLOAT64;
+	else if (!strcasecmp(s, "grouped")) *out = AVP_TYPE_GROUPED;
+	else return -1;
+	return 0;
+}
+
+static struct dict_object *ensure_vendor(uint32_t vendor_id)
+{
+	struct dict_object *v = NULL;
+	struct dict_vendor_data vd;
+	char vname[32];
+
+	if (!vendor_id) return NULL;
+	if (fd_dict_search(fd_g_config->cnf_dict, DICT_VENDOR, VENDOR_BY_ID, &vendor_id, &v, ENOENT) == 0) {
+		return v;
+	}
+	snprintf(vname, sizeof(vname), "Vendor-%u", vendor_id);
+	vd.vendor_id = vendor_id;
+	vd.vendor_name = vname;
+	if (fd_dict_new(fd_g_config->cnf_dict, DICT_VENDOR, &vd, NULL, &v) != 0) {
+		return NULL;
+	}
+	return v;
+}
+
+static void process_defines(switch_xml_t dict_xml)
+{
+	switch_xml_t d;
+
+	if (!dict_xml) return;
+	for (d = switch_xml_child(dict_xml, "define"); d; d = d->next) {
+		const char *name = switch_xml_attr_soft(d, "name");
+		const char *code = switch_xml_attr_soft(d, "code");
+		const char *vendor = switch_xml_attr(d, "vendor-id");
+		const char *btype = switch_xml_attr_soft(d, "base-type");
+		struct dict_object *obj = NULL;
+		struct dict_avp_data ad;
+
+		if (zstr(name) || zstr(code) || zstr(btype)) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "diameter: <define> needs name/code/base-type, skipping '%s'\n", name);
+			continue;
+		}
+		if (fd_dict_search(fd_g_config->cnf_dict, DICT_AVP, AVP_BY_NAME_ALL_VENDORS,
+						   (void *)name, &obj, ENOENT) == 0) {
+			continue;	/* dictionary already knows it; dictionary wins */
+		}
+		memset(&ad, 0, sizeof(ad));
+		ad.avp_code = (uint32_t)strtoul(code, NULL, 10);
+		ad.avp_vendor = vendor ? (uint32_t)strtoul(vendor, NULL, 10) : 0;
+		ad.avp_name = (char *)name;
+		ad.avp_flag_mask = AVP_FLAG_VENDOR | AVP_FLAG_MANDATORY;
+		ad.avp_flag_val = (ad.avp_vendor ? AVP_FLAG_VENDOR : 0) | AVP_FLAG_MANDATORY;
+		if (str_to_basetype(btype, &ad.avp_basetype) != 0) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "diameter: bad base-type '%s' for define '%s', skipping\n", btype, name);
+			continue;
+		}
+		if (ad.avp_vendor && !ensure_vendor(ad.avp_vendor)) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "diameter: cannot create vendor %u for define '%s'\n", ad.avp_vendor, name);
+			continue;
+		}
+		if (fd_dict_new(fd_g_config->cnf_dict, DICT_AVP, &ad, NULL, NULL) != 0) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "diameter: define '%s' rejected by dictionary (code clash?), skipping\n", name);
+		} else {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
+							  "diameter: defined AVP %s (code %u, vendor %u)\n", name, ad.avp_code, ad.avp_vendor);
+		}
+	}
+}
+
+static void free_avp_list(dm_avp_tmpl_t *t)
+{
+	while (t) {
+		dm_avp_tmpl_t *next = t->next;
+		free_avp_list(t->children);
+		switch_safe_free(t->name);
+		switch_safe_free(t->value);
+		free(t);
+		t = next;
+	}
+}
+
+/* returns NULL and sets *err on any invalid/unresolvable AVP */
+static dm_avp_tmpl_t *parse_avp_list(switch_xml_t parent, int *err)
+{
+	dm_avp_tmpl_t *head = NULL, **tail = &head;
+	switch_xml_t x;
+
+	for (x = switch_xml_child(parent, "avp"); x; x = x->next) {
+		const char *name = switch_xml_attr_soft(x, "name");
+		const char *source = switch_xml_attr(x, "source");
+		const char *value = switch_xml_attr(x, "value");
+		struct dict_avp_data ad;
+		dm_avp_tmpl_t *t = calloc(1, sizeof(*t));
+
+		switch_assert(t);
+		*tail = t;
+		tail = &t->next;
+		t->name = strdup(name);
+		t->mandatory = switch_true(switch_xml_attr_soft(x, "mandatory"));
+
+		if (fd_dict_search(fd_g_config->cnf_dict, DICT_AVP, AVP_BY_NAME_ALL_VENDORS,
+						   (void *)name, &t->dict_avp, ENOENT) != 0 || !t->dict_avp) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+							  "diameter: AVP '%s' not found in dictionary (add a <define> or load an extension)\n", name);
+			*err = 1;
+			return head;
+		}
+		fd_dict_getval(t->dict_avp, &ad);
+		t->basetype = ad.avp_basetype;
+
+		if (source && !strcasecmp(source, "var")) t->source = DM_SRC_VAR;
+		else if (source && !strcasecmp(source, "const")) t->source = DM_SRC_CONST;
+		else t->source = DM_SRC_NONE;
+		if (value) t->value = strdup(value);
+
+		if (switch_xml_child(x, "avp")) {
+			if (t->basetype != AVP_TYPE_GROUPED) {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+								  "diameter: AVP '%s' has children but is not Grouped\n", name);
+				*err = 1;
+				return head;
+			}
+			t->children = parse_avp_list(x, err);
+			if (*err) return head;
+		} else if (t->source == DM_SRC_NONE) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+							  "diameter: leaf AVP '%s' needs source=\"var|const\"\n", name);
+			*err = 1;
+			return head;
+		} else if (!t->value) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+							  "diameter: AVP '%s' needs a value attribute\n", name);
+			*err = 1;
+			return head;
+		}
+	}
+	return head;
+}
+
+static int bootstrap_command(dm_application_t *app, dm_command_t *cmd)
+{
+	struct dict_cmd_data cd;
+	char cname[192];
+
+	if (fd_dict_search(fd_g_config->cnf_dict, DICT_COMMAND, CMD_BY_CODE_R,
+					   &cmd->code, &cmd->dict_cmd_req, ENOENT) == 0) {
+		/* request exists (e.g. CCR from dict_dcca); assume the answer does too */
+		return 0;
+	}
+	memset(&cd, 0, sizeof(cd));
+	snprintf(cname, sizeof(cname), "%s-%s-Request", app->name, cmd->name);
+	cd.cmd_code = cmd->code;
+	cd.cmd_name = cname;
+	cd.cmd_flag_mask = CMD_FLAG_REQUEST | CMD_FLAG_PROXIABLE;
+	cd.cmd_flag_val = CMD_FLAG_REQUEST | CMD_FLAG_PROXIABLE;
+	if (fd_dict_new(fd_g_config->cnf_dict, DICT_COMMAND, &cd, app->dict_app, &cmd->dict_cmd_req) != 0) {
+		return -1;
+	}
+	snprintf(cname, sizeof(cname), "%s-%s-Answer", app->name, cmd->name);
+	cd.cmd_flag_val = CMD_FLAG_PROXIABLE;
+	if (fd_dict_new(fd_g_config->cnf_dict, DICT_COMMAND, &cd, app->dict_app, NULL) != 0) {
+		return -1;
+	}
+	return 0;
+}
+
+static int resolve_cache(dm_dict_cache_t *c)
+{
+	if (fd_dict_search(fd_g_config->cnf_dict, DICT_AVP, AVP_BY_NAME, "Destination-Realm", &c->dest_realm, ENOENT) ||
+		fd_dict_search(fd_g_config->cnf_dict, DICT_AVP, AVP_BY_NAME, "Auth-Application-Id", &c->auth_app_id, ENOENT) ||
+		fd_dict_search(fd_g_config->cnf_dict, DICT_AVP, AVP_BY_NAME, "Vendor-Specific-Application-Id", &c->vendor_specific_app_id, ENOENT) ||
+		fd_dict_search(fd_g_config->cnf_dict, DICT_AVP, AVP_BY_NAME, "Vendor-Id", &c->vendor_id, ENOENT)) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "diameter: base dictionary incomplete?!\n");
+		return -1;
+	}
+	return 0;
+}
+
+dm_config_t *dm_config_load(void)
+{
+	switch_xml_t cfg, xml, x, settings, param;
+	dm_config_t *c;
+	int napps = 0;
+
+	if (!(xml = switch_xml_open_cfg("diameter.conf", &cfg, NULL))) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "diameter: cannot open diameter.conf\n");
+		return NULL;
+	}
+	c = calloc(1, sizeof(*c));
+	switch_assert(c);
+	c->default_timeout_ms = 5000;
+
+	if ((settings = switch_xml_child(cfg, "settings"))) {
+		for (param = switch_xml_child(settings, "param"); param; param = param->next) {
+			const char *name = switch_xml_attr_soft(param, "name");
+			const char *val = switch_xml_attr_soft(param, "value");
+			if (!strcasecmp(name, "freediameter-config")) c->freediameter_conf = strdup(val);
+			else if (!strcasecmp(name, "default-timeout-ms")) c->default_timeout_ms = (uint32_t)strtoul(val, NULL, 10);
+		}
+	}
+
+	process_defines(switch_xml_child(cfg, "dictionary"));
+	if (resolve_cache(&c->cache) != 0) goto fail;
+
+	if ((x = switch_xml_child(cfg, "applications"))) {
+		switch_xml_t ax;
+		for (ax = switch_xml_child(x, "application"); ax; ax = ax->next) {
+			const char *id = switch_xml_attr_soft(ax, "id");
+			const char *name = switch_xml_attr_soft(ax, "name");
+			const char *vendor = switch_xml_attr(ax, "vendor-id");
+			const char *realm = switch_xml_attr_soft(ax, "dest-realm");
+			struct dict_object *vendor_obj = NULL;
+			dm_application_t *app;
+			switch_xml_t cx;
+
+			if (zstr(id) || zstr(name) || zstr(realm)) {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+								  "diameter: <application> needs id/name/dest-realm\n");
+				goto fail;
+			}
+			app = calloc(1, sizeof(*app));
+			switch_assert(app);
+			app->next = c->apps;
+			c->apps = app;
+			app->name = strdup(name);
+			app->id = (uint32_t)strtoul(id, NULL, 10);
+			app->vendor_id = vendor ? (uint32_t)strtoul(vendor, NULL, 10) : 0;
+			app->dest_realm = strdup(realm);
+
+			vendor_obj = ensure_vendor(app->vendor_id);
+			if (fd_dict_search(fd_g_config->cnf_dict, DICT_APPLICATION, APPLICATION_BY_ID,
+							   &app->id, &app->dict_app, ENOENT) != 0) {
+				struct dict_application_data adata = { app->id, app->name };
+				if (fd_dict_new(fd_g_config->cnf_dict, DICT_APPLICATION, &adata, vendor_obj, &app->dict_app) != 0) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+									  "diameter: cannot create application %u\n", app->id);
+					goto fail;
+				}
+			}
+			/* advertise in CER; must happen before fd_core_start().
+			 * On `diameter reload` (core already running) this harmlessly
+			 * re-advertises an already-supported app — freeDiameter ignores
+			 * the duplicate advertisement. */
+			fd_disp_app_support(app->dict_app, vendor_obj, 1, 0);
+
+			for (cx = switch_xml_child(ax, "command"); cx; cx = cx->next) {
+				const char *ccode = switch_xml_attr_soft(cx, "code");
+				const char *cname = switch_xml_attr_soft(cx, "name");
+				dm_command_t *cmd;
+				int err = 0;
+
+				if (zstr(ccode) || zstr(cname)) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+									  "diameter: <command> needs code/name\n");
+					goto fail;
+				}
+				cmd = calloc(1, sizeof(*cmd));
+				switch_assert(cmd);
+				cmd->next = app->commands;
+				app->commands = cmd;
+				cmd->name = strdup(cname);
+				cmd->code = (uint32_t)strtoul(ccode, NULL, 10);
+				if (bootstrap_command(app, cmd) != 0) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+									  "diameter: cannot bootstrap command %u\n", cmd->code);
+					goto fail;
+				}
+				cmd->avps = parse_avp_list(cx, &err);
+				if (err) goto fail;
+			}
+			napps++;
+		}
+	}
+
+	switch_xml_free(xml);
+	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "diameter: loaded %d application(s)\n", napps);
+	return c;
+
+fail:
+	switch_xml_free(xml);
+	dm_config_free(c);
+	return NULL;
+}
+
+void dm_config_free(dm_config_t *c)
+{
+	dm_application_t *a;
+
+	if (!c) return;
+	a = c->apps;
+	while (a) {
+		dm_application_t *anext = a->next;
+		dm_command_t *m = a->commands;
+		if (a->disp_hdl) {
+			fd_disp_unregister(&a->disp_hdl, NULL);
+		}
+		while (m) {
+			dm_command_t *mnext = m->next;
+			free_avp_list(m->avps);
+			switch_safe_free(m->name);
+			free(m);
+			m = mnext;
+		}
+		switch_safe_free(a->name);
+		switch_safe_free(a->dest_realm);
+		free(a);
+		a = anext;
+	}
+	switch_safe_free(c->freediameter_conf);
+	free(c);
+}
+
+dm_application_t *dm_config_find_app(dm_config_t *c, const char *name)
+{
+	dm_application_t *a;
+	for (a = c ? c->apps : NULL; a; a = a->next) {
+		if (!strcasecmp(a->name, name)) return a;
+	}
+	return NULL;
+}
+
+dm_command_t *dm_config_find_cmd(dm_application_t *app, const char *name)
+{
+	dm_command_t *m;
+	for (m = app ? app->commands : NULL; m; m = m->next) {
+		if (!strcasecmp(m->name, name)) return m;
+	}
+	return NULL;
+}
