@@ -169,10 +169,120 @@ static void dm_server_register(dm_config_t *cfg)
 	}
 }
 
+SWITCH_STANDARD_API(diameter_api_function)
+{
+	char *mydata, *argv[24] = { 0 };
+	int argc;
+
+	if (zstr(cmd)) {
+		stream->write_function(stream, "-ERR usage: diameter status|reload|request ...\n");
+		return SWITCH_STATUS_SUCCESS;
+	}
+	mydata = strdup(cmd);
+	argc = switch_separate_string(mydata, ' ', argv, (sizeof(argv) / sizeof(argv[0])));
+
+	if (!strcasecmp(argv[0], "status")) {
+		dm_application_t *a;
+		switch_thread_rwlock_rdlock(globals.cfg_rwlock);
+		stream->write_function(stream, "freeDiameter: %s (identity %s)\n",
+							   globals.fd_started ? "running" : "stopped", fd_g_config->cnf_diamid);
+		for (a = globals.cfg->apps; a; a = a->next) {
+			dm_command_t *m;
+			stream->write_function(stream, "application %s (id %u, dest-realm %s):", a->name, a->id, a->dest_realm);
+			for (m = a->commands; m; m = m->next) {
+				stream->write_function(stream, " %s(%u)", m->name, m->code);
+			}
+			stream->write_function(stream, "\n");
+		}
+		switch_thread_rwlock_unlock(globals.cfg_rwlock);
+	} else if (!strcasecmp(argv[0], "reload")) {
+		dm_config_t *ncfg = NULL, *old;
+		switch_thread_rwlock_wrlock(globals.cfg_rwlock);
+		ncfg = dm_config_load();
+		if (!ncfg) {
+			switch_thread_rwlock_unlock(globals.cfg_rwlock);
+			stream->write_function(stream, "-ERR reload failed, kept previous config\n");
+			goto done;
+		}
+		old = globals.cfg;
+		globals.cfg = ncfg;
+		dm_server_register(ncfg);
+		switch_thread_rwlock_unlock(globals.cfg_rwlock);
+		dm_config_free(old);            /* unregisters old dispatch handles */
+		stream->write_function(stream, "+OK reloaded\n");
+	} else if (!strcasecmp(argv[0], "request")) {
+		const char *app_name = NULL, *cmd_name = NULL, *uuid = NULL;
+		uint32_t timeout = 0;
+		switch_event_t *overrides = NULL;
+		switch_core_session_t *psession = NULL;
+		switch_channel_t *channel = NULL;
+		dm_application_t *app;
+		dm_command_t *dcmd;
+		struct msg *m = NULL;
+		char *err = NULL;
+		dm_transaction_t *tx;
+		int i;
+
+		switch_event_create_plain(&overrides, SWITCH_EVENT_CHANNEL_DATA);
+		for (i = 1; i < argc; i++) {
+			char *eq = strchr(argv[i], '=');
+			if (!eq) continue;
+			*eq++ = '\0';
+			if (!strcasecmp(argv[i], "app")) app_name = eq;
+			else if (!strcasecmp(argv[i], "command")) cmd_name = eq;
+			else if (!strcasecmp(argv[i], "uuid")) uuid = eq;
+			else if (!strcasecmp(argv[i], "timeout")) timeout = (uint32_t)strtoul(eq, NULL, 10);
+			else if (!strncasecmp(argv[i], "avp:", 4)) {
+				switch_event_add_header_string(overrides, SWITCH_STACK_BOTTOM, argv[i] + 4, eq);
+			}
+		}
+		if (uuid && (psession = switch_core_session_locate(uuid))) {
+			channel = switch_core_session_get_channel(psession);
+		}
+
+		switch_thread_rwlock_rdlock(globals.cfg_rwlock);
+		app = app_name ? dm_config_find_app(globals.cfg, app_name) : NULL;
+		dcmd = (app && cmd_name) ? dm_config_find_cmd(app, cmd_name) : NULL;
+		if (!app || !dcmd) {
+			switch_thread_rwlock_unlock(globals.cfg_rwlock);
+			stream->write_function(stream, "-ERR unknown app/command\n");
+			goto req_done;
+		}
+		if (!timeout) timeout = globals.cfg->default_timeout_ms;
+		if (dm_codec_encode(globals.cfg, app, dcmd, channel, overrides, &m, &err) != SWITCH_STATUS_SUCCESS) {
+			switch_thread_rwlock_unlock(globals.cfg_rwlock);
+			stream->write_function(stream, "-ERR LOCAL_MISSING_AVP %s\n", err ? err : "");
+			switch_safe_free(err);
+			goto req_done;
+		}
+		tx = dm_tx_send(&m, timeout, 0, uuid, app->name, dcmd->name);
+		switch_thread_rwlock_unlock(globals.cfg_rwlock);
+		dm_tx_wait(tx, timeout);
+		stream->write_function(stream, "+OK %s", dm_tx_result(tx));
+		if (dm_tx_decoded(tx)) {
+			switch_event_header_t *h;
+			for (h = dm_tx_decoded(tx)->headers; h; h = h->next) {
+				stream->write_function(stream, "\n%s: %s", h->name, h->value);
+			}
+		}
+		stream->write_function(stream, "\n");
+		dm_tx_unref(tx);
+req_done:
+		if (psession) switch_core_session_rwunlock(psession);
+		switch_event_destroy(&overrides);
+	} else {
+		stream->write_function(stream, "-ERR usage: diameter status|reload|request ...\n");
+	}
+done:
+	switch_safe_free(mydata);
+	return SWITCH_STATUS_SUCCESS;
+}
+
 SWITCH_MODULE_LOAD_FUNCTION(mod_diameter_load)
 {
 	char *fdconf;
 	switch_application_interface_t *app_interface;
+	switch_api_interface_t *api_interface;
 
 	*module_interface = switch_loadable_module_create_module_interface(pool, modname);
 	memset(&globals, 0, sizeof(globals));
@@ -222,6 +332,8 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_diameter_load)
 				   "Send a Diameter request built from diameter.conf templates and channel variables",
 				   diameter_request_function,
 				   "app=<name> command=<name> [timeout=<ms>] [fire-and-forget=true]", SAF_SUPPORT_NOMEDIA);
+	SWITCH_ADD_API(api_interface, "diameter", "Diameter API",
+				   diameter_api_function, "status|reload|request app=<A> command=<C> [uuid=<u>] [avp:<var>=<val>]");
 
 	return SWITCH_STATUS_SUCCESS;
 }
