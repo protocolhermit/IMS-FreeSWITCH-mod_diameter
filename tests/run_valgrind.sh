@@ -47,16 +47,25 @@ wait $FS
 kill "$PEER" 2>/dev/null; sleep 2; kill -9 "$PEER" 2>/dev/null
 wait "$PEER" 2>/dev/null || true
 
-# Fix 1: full 14-line window so helper-mediated allocations from our code stay visible
-# (e.g. malloc ← switch_strdup ← switch_event_add_header_string ← dm_transaction.c
-# puts our frame at depth 4+). Known freeDiameter global-dictionary allocator lines
-# excluded by symbol name instead of truncating the window.
-# ponytail: -A14 with symbol exclusion: our frames visible at any depth; fd_dict_new/
-# os0dup_int lines filtered out because those dict entries are never freed by design.
-if grep -E -A14 "(definitely|indirectly) lost" "$VLOG" \
-	| grep -vE "os0dup_int|fd_dict_new" \
-	| grep -qE "dm_config|dm_codec|dm_transaction|mod_diameter"; then
+# Per-loss-record filtering: a record counts as ours only when our frames appear
+# AND the allocation chain doesn't pass through freeDiameter's dictionary
+# (fd_dict_new/os0dup_int — global dict never freed by design, no per-entry free
+# API) or gnutls (freeDiameter TLS state). Frame-depth truncation (-A3) and
+# line-based grep -v are both wrong shapes: the first hides helper-mediated leaks
+# of ours (malloc ← switch_strdup ← ... ← dm_transaction.c at depth 4+), the
+# second can't remove a whole record by its allocator — our caller frames still
+# match on other lines of the same record.
+# ponytail: symbol denylist is the ceiling; if freeDiameter grows more never-freed
+# global state, add its allocator symbol here.
+OFFENDING=$(awk '
+/are (definitely|indirectly) lost/ { inrec = 1; rec = $0; next }
+inrec && /(at|by) 0x/ { rec = rec "\n" $0; next }
+inrec { if (rec !~ /fd_dict_new|os0dup_int|gnutls/ && rec ~ /dm_config|dm_codec|dm_transaction|mod_diameter/) print rec "\n"; inrec = 0; rec = "" }
+END { if (inrec && rec !~ /fd_dict_new|os0dup_int|gnutls/ && rec ~ /dm_config|dm_codec|dm_transaction|mod_diameter/) print rec }
+' "$VLOG")
+if [ -n "$OFFENDING" ]; then
     echo "FAIL: leaks traced to mod_diameter frames — see $VLOG"
+    echo "$OFFENDING"
     exit 1
 fi
 echo "PASS: no mod_diameter leaks"
