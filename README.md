@@ -3,7 +3,8 @@
 FreeSWITCH module embedding [freeDiameter](https://www.freediameter.net/) as an IMS MMTel Application
 Server. Sends and receives Diameter messages (Sh UDR, Ro CCR, Rf ACR, …) from dialplan apps and
 the ESL API; maps AVPs to/from channel variables. See `docs/mod_diameter_spec.md` for the full
-design spec.
+design spec, and **[docs/mod_diameter_guide.md](docs/mod_diameter_guide.md)** for the complete
+A-to-Z guide (architecture, wire-level examples, Sh/Ro/Rf walkthroughs, testing, troubleshooting).
 
 ## Dependencies
 
@@ -156,3 +157,8 @@ tests/run_valgrind.sh             # valgrind leak gate for one Sh round-trip
 
 6. **Rf offline charging is config-only.** Add an `<application id="3" name="Rf" …>` block with
    `<command code="271" name="ACR">` to `diameter.conf`. No code changes needed.
+
+7. **Fresh `Session-Id` per request.** The auto-injected `Session-Id` is generated anew for every
+   request, so session-based Ro charging (CCR-I/U/T sharing one Session-Id per RFC 4006) is not
+   spec-conformant yet — a strict OCS treats each CCR as a separate session. Event-based charging
+   (CC-Request-Type=4) and Rf are unaffected. Planned: Session-Id override from a channel variable.
