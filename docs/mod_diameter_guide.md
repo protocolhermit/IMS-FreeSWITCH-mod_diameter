@@ -436,15 +436,14 @@ Every request automatically gets, in this order, before your payload AVPs:
 
 | AVP | Where the value comes from |
 |---|---|
-| `Session-Id` | Generated fresh per request by freeDiameter (`<identity>;<high>;<low>` format) |
+| `Session-Id` | The `diameter_session_id` channel variable if set (pin it for CCR-I/U/T continuity — §9.3); otherwise generated fresh per request (`<identity>;<high>;<low>` format) |
 | `Origin-Host` | freeDiameter config `Identity` |
 | `Origin-Realm` | freeDiameter config `Realm` |
 | `Destination-Realm` | The application's `dest-realm` attribute |
 | `Vendor-Specific-Application-Id { Vendor-Id, Auth-Application-Id }` | When the application has `vendor-id` |
 | `Auth-Application-Id` | When it doesn't |
 
-Config templates carry **payload only**. (See §16 for the Session-Id-per-request implication
-on session-based Ro charging.)
+Config templates carry **payload only**.
 
 ---
 
@@ -674,16 +673,14 @@ diameter_avp_Multiple-Services-Credit-Control_Result-Code                     = 
 diameter_avp_Multiple-Services-Credit-Control_2_Granted-Service-Unit_CC-Time  = 30
 ```
 
-### 9.3 Session-based charging (CCR-I/U/T) — read this box first
+### 9.3 Session-based charging (CCR-I/U/T) — the Session-Id rule
 
-> ⚠️ **Current limitation:** RFC 4006 session charging requires CCR-I, every CCR-U, and the
-> CCR-T to carry the **same** Diameter `Session-Id`. The module generates a **fresh Session-Id
-> per request** (it's an auto-injected AVP, not template-controllable today). A strict OCS will
-> therefore treat each CCR as a separate one-shot session. Until a "Session-Id from channel
-> variable" override is added, use session-based Ro only against an OCS/emulator that
-> correlates on Subscription-Id, or use event charging (§9.1) / Rf offline charging (§10).
-> Everything below is the correct *shape* of the logic and works unchanged once the override
-> lands.
+> 📌 RFC 4006 session charging requires CCR-I, every CCR-U, and the CCR-T to carry the
+> **same** Diameter `Session-Id`. By default the module generates a fresh Session-Id per
+> request, so you must **pin it**: after CCR-I, the answer mirrors the Session-Id back as
+> `diameter_avp_Session-Id` — copy that into the `diameter_session_id` channel variable, and
+> every subsequent request on the channel reuses it. That's the one extra line in the loop
+> below (and it's the only thing that distinguishes a session sequence from one-shot requests).
 
 ```lua
 -- ro_charging.lua — quota-driven call supervision skeleton
@@ -706,6 +703,9 @@ end
 
 local granted = send_ccr(session, 1)            -- CCR-INITIAL at answer
 if not granted then session:hangup("PAYMENT_REQUIRED") return end
+
+-- pin the Session-Id for the rest of the charging session (RFC 4006 continuity)
+session:setVariable("diameter_session_id", session:getVariable("diameter_avp_Session-Id"))
 
 while session:ready() do
     session:sleep((granted - 5) * 1000)          -- wake 5s before quota expiry
@@ -972,7 +972,7 @@ Log level: the module logs decode results at DEBUG and lifecycle at NOTICE/INFO 
 | # | Limitation | Impact / workaround |
 |---|---|---|
 | 1 | freeDiameter core initializes once per process | No module unload/reload cycle; restart FreeSWITCH. `diameter reload` (config only) is unaffected |
-| 2 | Fresh `Session-Id` per request | Session-based Ro (CCR-I/U/T continuity) not spec-conformant yet (§9.3). Event charging and Rf are unaffected. Planned: Session-Id override from a channel variable |
+| 2 | `Session-Id` is fresh per request unless pinned | Session-based Ro (CCR-I/U/T) needs the `diameter_session_id` variable set from the CCR-I answer's `diameter_avp_Session-Id` (§9.3). Unpinned requests each get a generated Session-Id |
 | 3 | OctetString decode buffer is 1 KB; NUL bytes truncate | Very large Sh profiles truncate in channel variables. Ceiling documented in `dm_codec.c`; raise the buffer if your profiles are bigger |
 | 4 | Inbound requests are always auto-answered 2001 | You can't answer a PNR with an error or defer it. Fine for notification-style traffic; scriptable answers would be an extension |
 | 5 | `diameter status` shows config + core state, not per-peer state or in-flight counts | Peer connectivity is visible in freeDiameter logging; there's no transaction registry by design |

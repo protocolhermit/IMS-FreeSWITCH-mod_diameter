@@ -38,6 +38,7 @@ typedef struct dm_application {
 } dm_application_t;
 
 typedef struct dm_dict_cache {
+	struct dict_object *session_id;
 	struct dict_object *dest_realm;
 	struct dict_object *auth_app_id;
 	struct dict_object *vendor_specific_app_id;

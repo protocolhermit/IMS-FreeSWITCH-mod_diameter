@@ -158,7 +158,8 @@ tests/run_valgrind.sh             # valgrind leak gate for one Sh round-trip
 6. **Rf offline charging is config-only.** Add an `<application id="3" name="Rf" …>` block with
    `<command code="271" name="ACR">` to `diameter.conf`. No code changes needed.
 
-7. **Fresh `Session-Id` per request.** The auto-injected `Session-Id` is generated anew for every
-   request, so session-based Ro charging (CCR-I/U/T sharing one Session-Id per RFC 4006) is not
-   spec-conformant yet — a strict OCS treats each CCR as a separate session. Event-based charging
-   (CC-Request-Type=4) and Rf are unaffected. Planned: Session-Id override from a channel variable.
+7. **`Session-Id` is fresh per request unless pinned.** Set the `diameter_session_id` channel
+   variable (or `avp:diameter_session_id=...` on the API command) to pin the Session-Id — required
+   for session-based Ro charging (CCR-I/U/T must share one Session-Id per RFC 4006). Answers mirror
+   it back as `diameter_avp_Session-Id`, so a script can capture the CCR-I's Session-Id and set
+   `diameter_session_id` before CCR-U/T. When unset, each request gets a fresh generated Session-Id.

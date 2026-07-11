@@ -124,7 +124,21 @@ switch_status_t dm_codec_encode(dm_config_t *cfg, dm_application_t *app, dm_comm
 	if (fd_msg_new(cmd->dict_cmd_req, MSGFL_ALLOC_ETEID, &m) != 0) return SWITCH_STATUS_FALSE;
 	fd_msg_hdr(m, &hdr);
 	hdr->msg_appl = app->id;
-	if (fd_msg_new_session(m, NULL, 0) != 0) goto fail;
+	{
+		/* Session-Id: caller may pin it via the diameter_session_id override
+		 * header or channel variable (RFC 4006 CCR-I/U/T continuity needs one
+		 * Session-Id across the whole charging session — answers mirror it
+		 * back as diameter_avp_Session-Id, so scripts can carry it forward).
+		 * Otherwise generate a fresh one. */
+		const char *sid = NULL;
+		if (overrides) sid = switch_event_get_header(overrides, "diameter_session_id");
+		if (!sid && channel) sid = switch_channel_get_variable(channel, "diameter_session_id");
+		if (!zstr(sid)) {
+			if (add_os_avp(m, cfg->cache.session_id, sid) != 0) goto fail;
+		} else {
+			if (fd_msg_new_session(m, NULL, 0) != 0) goto fail;
+		}
+	}
 	if (fd_msg_add_origin(m, 0) != 0) goto fail;
 	if (add_os_avp(m, cfg->cache.dest_realm, app->dest_realm) != 0) goto fail;
 

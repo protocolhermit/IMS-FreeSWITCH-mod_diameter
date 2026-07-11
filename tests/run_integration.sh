@@ -91,6 +91,10 @@ scenario_api() {
 	$FS_CLI -x "diameter request app=Sh command=UDR avp:sip_to_uri=sip:bob@ims.test" > /tmp/dm_fs/api_out2.txt 2>&1
 	if grep -q "+OK OK" /tmp/dm_fs/api_out2.txt; then PASS=$((PASS+1)); echo "PASS: API request after reload";
 	else FAIL=$((FAIL+1)); echo "FAIL: API request after reload"; fi
+	# pinned Session-Id (diameter_session_id override) must be mirrored back in the answer
+	$FS_CLI -x "diameter request app=Sh command=UDR avp:sip_to_uri=sip:bob@ims.test avp:diameter_session_id=fs.mmtel.test;1;1;pinned" > /tmp/dm_fs/api_out3.txt 2>&1
+	if grep -q "AVP-Session-Id: fs.mmtel.test;1;1;pinned" /tmp/dm_fs/api_out3.txt; then PASS=$((PASS+1)); echo "PASS: pinned Session-Id mirrored in answer";
+	else FAIL=$((FAIL+1)); echo "FAIL: pinned Session-Id (got: $(grep 'AVP-Session-Id' /tmp/dm_fs/api_out3.txt))"; fi
 	stop_fs; stop_peer
 }
 

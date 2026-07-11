@@ -180,7 +180,8 @@ static int bootstrap_command(dm_application_t *app, dm_command_t *cmd)
 
 static int resolve_cache(dm_dict_cache_t *c)
 {
-	if (fd_dict_search(fd_g_config->cnf_dict, DICT_AVP, AVP_BY_NAME, "Destination-Realm", &c->dest_realm, ENOENT) ||
+	if (fd_dict_search(fd_g_config->cnf_dict, DICT_AVP, AVP_BY_NAME, "Session-Id", &c->session_id, ENOENT) ||
+		fd_dict_search(fd_g_config->cnf_dict, DICT_AVP, AVP_BY_NAME, "Destination-Realm", &c->dest_realm, ENOENT) ||
 		fd_dict_search(fd_g_config->cnf_dict, DICT_AVP, AVP_BY_NAME, "Auth-Application-Id", &c->auth_app_id, ENOENT) ||
 		fd_dict_search(fd_g_config->cnf_dict, DICT_AVP, AVP_BY_NAME, "Vendor-Specific-Application-Id", &c->vendor_specific_app_id, ENOENT) ||
 		fd_dict_search(fd_g_config->cnf_dict, DICT_AVP, AVP_BY_NAME, "Vendor-Id", &c->vendor_id, ENOENT)) {
