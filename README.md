@@ -145,8 +145,9 @@ tests/run_valgrind.sh             # valgrind leak gate for one Sh round-trip
    `diameter_result=OK` and `diameter_result_code=<code>`. A local routing failure (3002
    UNABLE_TO_DELIVER) or no-peer condition may produce `OK code=3002` or `TIMEOUT`.
 
-3. **Binary AVP values with NUL bytes truncate.** OctetString decode uses a 1 KB buffer; large
-   Sh User-Data payloads (binary Sh XML) will truncate when mapped to channel variables.
+3. **Binary AVP values with NUL bytes truncate at the first NUL.** OctetString decode
+   handles values up to 64 KB (heap-allocated above 1 KB); embedded NULs still truncate
+   because values map to C-string channel variables.
 
 4. **Unload during in-flight transactions.** `mod_diameter_shutdown` shuts down the freeDiameter
    core immediately. In-flight transactions rely on their +2s safety timeout to self-clean.
