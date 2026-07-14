@@ -209,13 +209,20 @@ static void walk_avps(msg_or_avp *parent, const char *prefix, switch_event_t *ev
 				walk_avps(a, fname, ev);
 			} else if (ah->avp_value) {
 				char vbuf[1024];
+				char *vptr = vbuf;
 				switch (ad.avp_basetype) {
 				case AVP_TYPE_OCTETSTRING: {
-					/* ponytail: embedded NULs truncate; fine for signalling payloads */
+					/* ponytail: embedded NULs truncate; fine for signalling payloads.
+					 * Values > 1 KB heap-allocate (Sh User-Data XML runs to several KB);
+					 * 64 KB cap. */
 					size_t n = ah->avp_value->os.len;
-					if (n > sizeof(vbuf) - 1) n = sizeof(vbuf) - 1;
-					memcpy(vbuf, ah->avp_value->os.data, n);
-					vbuf[n] = '\0';
+					if (n > 65535) n = 65535;
+					if (n > sizeof(vbuf) - 1) {
+						vptr = malloc(n + 1);
+						if (!vptr) { vptr = vbuf; n = sizeof(vbuf) - 1; }
+					}
+					memcpy(vptr, ah->avp_value->os.data, n);
+					vptr[n] = '\0';
 					break;
 				}
 				case AVP_TYPE_INTEGER32:  snprintf(vbuf, sizeof(vbuf), "%d", ah->avp_value->i32); break;
@@ -226,7 +233,8 @@ static void walk_avps(msg_or_avp *parent, const char *prefix, switch_event_t *ev
 				case AVP_TYPE_FLOAT64:    snprintf(vbuf, sizeof(vbuf), "%f", ah->avp_value->f64); break;
 				default: vbuf[0] = '\0'; break;
 				}
-				add_avp_header(ev, flat, vbuf, NULL, 0);
+				add_avp_header(ev, flat, vptr, NULL, 0);
+				if (vptr != vbuf) free(vptr);
 			}
 		} else {
 			/* not in any dictionary: name it by code, value unavailable */

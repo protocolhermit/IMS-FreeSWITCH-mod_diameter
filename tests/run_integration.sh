@@ -29,6 +29,13 @@ scenario_sh_ok() {
 	stop_fs; stop_peer
 }
 
+scenario_sh_bigdata() {
+	start_peer bigdata; start_fs
+	call 9001
+	expect_log "MARKER_END_4K" "4KB Sh User-Data decoded without truncation"
+	stop_fs; stop_peer
+}
+
 scenario_missing_avp() {
 	start_peer normal; start_fs
 	call 9003
@@ -98,7 +105,7 @@ scenario_api() {
 	stop_fs; stop_peer
 }
 
-ALL="sh_ok missing_avp faf ro_ok timeout error_code peer_down pnr api"
+ALL="sh_ok sh_bigdata missing_avp faf ro_ok timeout error_code peer_down pnr api"
 for s in ${*:-$ALL}; do "scenario_$s"; done
 echo "== $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

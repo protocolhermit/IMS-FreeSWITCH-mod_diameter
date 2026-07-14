@@ -1,6 +1,6 @@
 """Scripted HSS/OCS test peer for mod_diameter integration tests.
 
-Usage: test_peer.py [normal|silent|error|pnr]
+Usage: test_peer.py [normal|silent|error|pnr|bigdata]
 """
 import logging
 import signal
@@ -23,6 +23,10 @@ MODE = sys.argv[1] if len(sys.argv) > 1 else "normal"
 SH_USER_DATA = (b"<Sh-Data><RepositoryData><ServiceIndication>mmtel"
                 b"</ServiceIndication></RepositoryData></Sh-Data>")
 
+SH_USER_DATA_BIG = (b"<Sh-Data><RepositoryData><ServiceIndication>mmtel"
+                    b"</ServiceIndication><Filler>" + b"A" * 4000 +
+                    b"</Filler><End>MARKER_END_4K</End></RepositoryData></Sh-Data>")
+
 
 def handle_sh(app, message):
     print("Sh request received", flush=True)
@@ -30,6 +34,10 @@ def handle_sh(app, message):
         return None                          # let the client time out
     if MODE == "error":
         return app.generate_answer(message, result_code=5012)
+    if MODE == "bigdata":
+        answer = app.generate_answer(message, result_code=E_RESULT_CODE_DIAMETER_SUCCESS)
+        answer.user_data = SH_USER_DATA_BIG
+        return answer
     answer = app.generate_answer(message, result_code=E_RESULT_CODE_DIAMETER_SUCCESS)
     answer.user_data = SH_USER_DATA
     return answer
