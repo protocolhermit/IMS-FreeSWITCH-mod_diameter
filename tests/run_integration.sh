@@ -6,8 +6,18 @@ LOG=/tmp/dm_fs/log/freeswitch.log
 PEER_LOG=/tmp/dm_fs/peer.log
 DIR="$(cd "$(dirname "$0")" && pwd)"
 PASS=0; FAIL=0; PEER_PID=""
+# start_peer redirects into $PEER_LOG before fs_sandbox/start_fs.sh gets a
+# chance to mkdir /tmp/dm_fs (it runs second, in every scenario's
+# "start_peer; start_fs" order) -- on a freshly wiped /tmp/dm_fs the very
+# first scenario's peer redirect fails silently and the peer never launches.
+mkdir -p /tmp/dm_fs
 
-start_peer() { "$DIR/peer/venv/bin/python" "$DIR/peer/test_peer.py" "$1" >"$PEER_LOG" 2>&1 & PEER_PID=$!; sleep 2; }
+start_peer() { "$DIR/peer/venv/bin/python" "$DIR/peer/test_peer.py" "$1" >"$PEER_LOG" 2>&1 & PEER_PID=$!
+               # test_peer.py prints this only after node.start() (dictionary load +
+               # listener + worker threads) fully completes -- a more precise readiness
+               # signal than "the listening socket exists", which can open before the
+               # node is actually ready to process a request.
+               local i; for i in $(seq 1 300); do grep -q "^test peer up" "$PEER_LOG" 2>/dev/null && break; sleep 0.2; done; }
 # SIGTERM then SIGKILL: python-diameter's non-daemon worker threads often
 # ignore the first TERM and would block `wait` for minutes.
 stop_peer()  { [ -n "$PEER_PID" ] && { kill "$PEER_PID" 2>/dev/null; sleep 2; kill -9 "$PEER_PID" 2>/dev/null; }; wait "$PEER_PID" 2>/dev/null; PEER_PID=""; }

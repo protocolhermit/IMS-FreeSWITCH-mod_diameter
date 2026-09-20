@@ -1,5 +1,8 @@
 .worktrees/
 mod_diameter.so
+mod_diameter.la
+*.lo
 *.o
+.libs/
 tests/peer/venv/
 .superpowers/

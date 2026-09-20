@@ -4,16 +4,21 @@ FS_CFLAGS := $(shell $(PKGCONF) --cflags freeswitch)
 MODDIR := $(shell $(PKGCONF) --variable=modulesdir freeswitch)
 CFLAGS += -fPIC -g -O2 -Wall $(FS_CFLAGS)
 LDLIBS := -lfdcore -lfdproto -lpthread
+LIBTOOL := libtool --quiet --tag=CC
 SRCS := $(wildcard src/*.c)
 HDRS := $(wildcard src/*.h)
+OBJS := $(SRCS:.c=.lo)
 
-mod_diameter.so: $(SRCS) $(HDRS)
-	$(CC) -shared $(CFLAGS) -o $@ $(SRCS) $(LDLIBS)
+mod_diameter.la: $(OBJS)
+	$(LIBTOOL) --mode=link $(CC) $(CFLAGS) -o $@ $(OBJS) $(LDLIBS) -rpath $(MODDIR) -module -avoid-version -shared
 
-install: mod_diameter.so
-	cp mod_diameter.so $(MODDIR)/
+src/%.lo: src/%.c $(HDRS)
+	$(LIBTOOL) --mode=compile $(CC) $(CFLAGS) -c $< -o $@
+
+install: mod_diameter.la
+	$(LIBTOOL) --mode=install install -c mod_diameter.la $(MODDIR)/
 
 clean:
-	rm -f mod_diameter.so
+	$(LIBTOOL) --mode=clean rm -f mod_diameter.la $(OBJS)
 
 .PHONY: install clean
