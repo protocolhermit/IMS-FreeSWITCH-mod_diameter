@@ -70,7 +70,7 @@ SWITCH_STANDARD_APP(diameter_request_function)
 	dm_transaction_t *tx;
 
 	if (zstr(data)) {
-		switch_channel_set_variable(channel, "diameter_result", "LOCAL_MISSING_AVP");
+		switch_channel_set_variable(channel, "diameter_result", "LOCAL_BAD_REQUEST");
 		switch_channel_set_variable(channel, "diameter_error_detail", "usage: app=<name> command=<name>");
 		return;
 	}
@@ -82,7 +82,7 @@ SWITCH_STANDARD_APP(diameter_request_function)
 	cmd = (app && cmd_name) ? dm_config_find_cmd(app, cmd_name) : NULL;
 	if (!app || !cmd) {
 		switch_thread_rwlock_unlock(globals.cfg_rwlock);
-		switch_channel_set_variable(channel, "diameter_result", "LOCAL_MISSING_AVP");
+		switch_channel_set_variable(channel, "diameter_result", "LOCAL_BAD_REQUEST");
 		switch_channel_set_variable(channel, "diameter_error_detail", "unknown app/command");
 		return;
 	}
@@ -90,7 +90,8 @@ SWITCH_STANDARD_APP(diameter_request_function)
 
 	if (dm_codec_encode(globals.cfg, app, cmd, channel, NULL, &m, &err) != SWITCH_STATUS_SUCCESS) {
 		switch_thread_rwlock_unlock(globals.cfg_rwlock);
-		switch_channel_set_variable(channel, "diameter_result", "LOCAL_MISSING_AVP");
+		switch_channel_set_variable(channel, "diameter_result",
+									(err && !strcmp(err, DM_ERR_INTERNAL)) ? "LOCAL_ENCODE_ERROR" : "LOCAL_MISSING_AVP");
 		if (err) {
 			switch_channel_set_variable(channel, "diameter_error_detail", err);
 			free(err);
@@ -100,7 +101,10 @@ SWITCH_STANDARD_APP(diameter_request_function)
 	tx = dm_tx_send(&m, timeout, faf, switch_core_session_get_uuid(session), app->name, cmd->name);
 	switch_thread_rwlock_unlock(globals.cfg_rwlock);   /* templates not needed past encode */
 
-	if (faf) return;                                   /* results only via diameter::answer event */
+	if (faf) {                                         /* results only via diameter::answer event */
+		if (!tx) switch_channel_set_variable(channel, "diameter_result", "SEND_FAILED");
+		return;
+	}
 
 	/* drop the previous answer's results so a timeout / error answer can't be
 	 * mistaken for the earlier grant (charging reads these) */
@@ -147,7 +151,7 @@ static int dm_server_cb(struct msg **msg, struct avp *avp, struct session *sess,
 	const char *result = "DIAMETER_SUCCESS";
 
 	(void)avp; (void)sess;
-	if (fd_msg_hdr(*msg, &hdr) != 0 || !hdr) {
+	if (fd_msg_hdr(*msg, &hdr) != 0 || !hdr || !(hdr->msg_flags & CMD_FLAG_REQUEST)) {   /* only answer requests */
 		*act = DISP_ACT_CONT;
 		return 0;
 	}
@@ -214,6 +218,10 @@ SWITCH_STANDARD_API(diameter_api_function)
 	}
 	mydata = strdup(cmd);
 	argc = switch_separate_string(mydata, ' ', argv, (sizeof(argv) / sizeof(argv[0])));
+	if (argc == (int)(sizeof(argv) / sizeof(argv[0]))) {
+		stream->write_function(stream, "-ERR too many arguments (max %d)\n", (int)(sizeof(argv) / sizeof(argv[0])) - 1);
+		goto done;
+	}
 
 	if (argc < 1 || !argv[0]) {      /* whitespace-only input */
 		stream->write_function(stream, "-ERR usage: diameter status|reload|request ...\n");
@@ -284,7 +292,11 @@ SWITCH_STANDARD_API(diameter_api_function)
 				switch_event_add_header_string(overrides, SWITCH_STACK_BOTTOM, argv[i] + 4, eq);
 			}
 		}
-		if (uuid && (psession = switch_core_session_locate(uuid))) {
+		if (uuid) {
+			if (!(psession = switch_core_session_locate(uuid))) {
+				stream->write_function(stream, "-ERR no such channel %s\n", uuid);
+				goto req_done;
+			}
 			channel = switch_core_session_get_channel(psession);
 		}
 
@@ -293,20 +305,22 @@ SWITCH_STANDARD_API(diameter_api_function)
 		dcmd = (app && cmd_name) ? dm_config_find_cmd(app, cmd_name) : NULL;
 		if (!app || !dcmd) {
 			switch_thread_rwlock_unlock(globals.cfg_rwlock);
-			stream->write_function(stream, "-ERR unknown app/command\n");
+			stream->write_function(stream, "-ERR LOCAL_BAD_REQUEST unknown app/command\n");
 			goto req_done;
 		}
 		if (!timeout) timeout = globals.cfg->default_timeout_ms;
 		if (dm_codec_encode(globals.cfg, app, dcmd, channel, overrides, &m, &err) != SWITCH_STATUS_SUCCESS) {
 			switch_thread_rwlock_unlock(globals.cfg_rwlock);
-			stream->write_function(stream, "-ERR LOCAL_MISSING_AVP %s\n", err ? err : "");
+			stream->write_function(stream, "-ERR %s %s\n",
+								   (err && !strcmp(err, DM_ERR_INTERNAL)) ? "LOCAL_ENCODE_ERROR" : "LOCAL_MISSING_AVP", err ? err : "");
 			switch_safe_free(err);
 			goto req_done;
 		}
 		tx = dm_tx_send(&m, timeout, 0, uuid, app->name, dcmd->name);
 		switch_thread_rwlock_unlock(globals.cfg_rwlock);
 		dm_tx_wait(tx, timeout);
-		stream->write_function(stream, "+OK %s", dm_tx_result(tx));
+		/* +OK only when an answer arrived; TIMEOUT/SEND_FAILED are errors to ESL clients */
+		stream->write_function(stream, "%s %s", strcmp(dm_tx_result(tx), "OK") ? "-ERR" : "+OK", dm_tx_result(tx));
 		if (dm_tx_decoded(tx)) {
 			switch_event_header_t *h;
 			for (h = dm_tx_decoded(tx)->headers; h; h = h->next) {
@@ -392,6 +406,14 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_diameter_load)
 SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_diameter_shutdown)
 {
 	if (globals.fd_started) {
+		/* unregister our dispatch handlers while the core is still alive; core
+		 * teardown frees its dispatch lists and a later unregister would be a UAF */
+		dm_application_t *a;
+		switch_thread_rwlock_wrlock(globals.cfg_rwlock);
+		for (a = globals.cfg ? globals.cfg->apps : NULL; a; a = a->next) {
+			if (a->disp_hdl) fd_disp_unregister(&a->disp_hdl, NULL);
+		}
+		switch_thread_rwlock_unlock(globals.cfg_rwlock);
 		fd_core_shutdown();
 		fd_core_wait_shutdown_complete();
 	}

@@ -123,7 +123,7 @@ static switch_status_t encode_list(dm_avp_tmpl_t *list, msg_or_avp *parent,
 	return SWITCH_STATUS_SUCCESS;
 
 fderr:
-	*err = strdup("freediameter-internal");
+	*err = strdup(DM_ERR_INTERNAL);
 	return SWITCH_STATUS_FALSE;
 }
 
@@ -136,7 +136,10 @@ switch_status_t dm_codec_encode(dm_config_t *cfg, dm_application_t *app, dm_comm
 	int added = 0;
 
 	*err_detail = NULL;
-	if (fd_msg_new(cmd->dict_cmd_req, MSGFL_ALLOC_ETEID, &m) != 0) return SWITCH_STATUS_FALSE;
+	if (fd_msg_new(cmd->dict_cmd_req, MSGFL_ALLOC_ETEID, &m) != 0) {
+		*err_detail = strdup(DM_ERR_INTERNAL);
+		return SWITCH_STATUS_FALSE;
+	}
 	fd_msg_hdr(m, &hdr);
 	hdr->msg_appl = app->id;
 	{
@@ -179,6 +182,7 @@ switch_status_t dm_codec_encode(dm_config_t *cfg, dm_application_t *app, dm_comm
 
 fail:
 	fd_msg_free(m);
+	*err_detail = strdup(DM_ERR_INTERNAL);
 	return SWITCH_STATUS_FALSE;
 }
 
@@ -200,7 +204,9 @@ static void add_avp_header(switch_event_t *ev, const char *flat, const char *val
 	if (fname) snprintf(fname, fname_len, "%s", cand + 4);   /* strip "AVP-" */
 }
 
-static void walk_avps(msg_or_avp *parent, const char *prefix, switch_event_t *ev)
+#define DM_MAX_DEPTH 16   /* a peer can nest Grouped AVPs ~2M deep; don't recurse that far */
+
+static void walk_avps(msg_or_avp *parent, const char *prefix, switch_event_t *ev, int depth)
 {
 	struct avp *a = NULL;
 
@@ -221,7 +227,12 @@ static void walk_avps(msg_or_avp *parent, const char *prefix, switch_event_t *ev
 			if (ad.avp_basetype == AVP_TYPE_GROUPED) {
 				char fname[512];
 				add_avp_header(ev, flat, "[grouped]", fname, sizeof(fname));
-				walk_avps(a, fname, ev);
+				if (depth >= DM_MAX_DEPTH) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+									  "diameter: AVP %s nested deeper than %d levels, children skipped\n", flat, DM_MAX_DEPTH);
+				} else {
+					walk_avps(a, fname, ev, depth + 1);
+				}
 			} else if (ah->avp_value) {
 				char vbuf[1024];
 				char *vptr = vbuf;
@@ -252,8 +263,8 @@ static void walk_avps(msg_or_avp *parent, const char *prefix, switch_event_t *ev
 				case AVP_TYPE_INTEGER64:  snprintf(vbuf, sizeof(vbuf), "%" PRId64, (int64_t)ah->avp_value->i64); break;
 				case AVP_TYPE_UNSIGNED32: snprintf(vbuf, sizeof(vbuf), "%u", ah->avp_value->u32); break;
 				case AVP_TYPE_UNSIGNED64: snprintf(vbuf, sizeof(vbuf), "%" PRIu64, (uint64_t)ah->avp_value->u64); break;
-				case AVP_TYPE_FLOAT32:    snprintf(vbuf, sizeof(vbuf), "%f", ah->avp_value->f32); break;
-				case AVP_TYPE_FLOAT64:    snprintf(vbuf, sizeof(vbuf), "%f", ah->avp_value->f64); break;
+				case AVP_TYPE_FLOAT32:    snprintf(vbuf, sizeof(vbuf), "%.9g", (double)ah->avp_value->f32); break;
+				case AVP_TYPE_FLOAT64:    snprintf(vbuf, sizeof(vbuf), "%.17g", ah->avp_value->f64); break;
 				default: vbuf[0] = '\0'; break;
 				}
 				add_avp_header(ev, flat, vptr, NULL, 0);
@@ -273,6 +284,6 @@ switch_status_t dm_codec_decode(struct msg *m, switch_event_t *ev)
 {
 	/* best effort: resolves models for all dictionary-known AVPs */
 	fd_msg_parse_dict(m, fd_g_config->cnf_dict, NULL);
-	walk_avps(m, NULL, ev);
+	walk_avps(m, NULL, ev, 0);
 	return SWITCH_STATUS_SUCCESS;
 }

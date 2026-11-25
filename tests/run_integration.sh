@@ -72,6 +72,9 @@ scenario_timeout() {
 	start_peer silent; start_fs
 	call 9001 8
 	expect_log "DM_TEST ext=9001 result=TIMEOUT" "silent peer -> TIMEOUT"
+	$FS_CLI -x "diameter request app=Sh command=UDR avp:sip_to_uri=sip:bob@ims.test timeout=1000" > /tmp/dm_fs/api_to.txt 2>&1
+	if grep -q "^-ERR TIMEOUT" /tmp/dm_fs/api_to.txt; then PASS=$((PASS+1)); echo "PASS: API timeout -> -ERR TIMEOUT";
+	else FAIL=$((FAIL+1)); echo "FAIL: API timeout (got: $(head -1 /tmp/dm_fs/api_to.txt))"; fi
 	stop_fs; stop_peer
 }
 
@@ -146,6 +149,12 @@ scenario_api() {
 	$FS_CLI -x "diameter request app=Sh command=UDR avp:sip_to_uri=sip:bob@ims.test" > /tmp/dm_fs/api_out2.txt 2>&1
 	if grep -q "+OK OK" /tmp/dm_fs/api_out2.txt; then PASS=$((PASS+1)); echo "PASS: API request after reload";
 	else FAIL=$((FAIL+1)); echo "FAIL: API request after reload"; fi
+	$FS_CLI -x "diameter request app=Nope command=UDR" 2>&1 | grep -q "^-ERR LOCAL_BAD_REQUEST" \
+		&& { PASS=$((PASS+1)); echo "PASS: API unknown app -> LOCAL_BAD_REQUEST"; } \
+		|| { FAIL=$((FAIL+1)); echo "FAIL: API unknown app"; }
+	$FS_CLI -x "diameter request app=Sh command=UDR uuid=00000000-0000-0000-0000-000000000000" 2>&1 | grep -q "^-ERR no such channel" \
+		&& { PASS=$((PASS+1)); echo "PASS: API bad uuid -> -ERR no such channel"; } \
+		|| { FAIL=$((FAIL+1)); echo "FAIL: API bad uuid"; }
 	# pinned Session-Id (diameter_session_id override) must be mirrored back in the answer
 	$FS_CLI -x "diameter request app=Sh command=UDR avp:sip_to_uri=sip:bob@ims.test avp:diameter_session_id=fs.mmtel.test;1;1;pinned" > /tmp/dm_fs/api_out3.txt 2>&1
 	if grep -q "AVP-Session-Id: fs.mmtel.test;1;1;pinned" /tmp/dm_fs/api_out3.txt; then PASS=$((PASS+1)); echo "PASS: pinned Session-Id mirrored in answer";

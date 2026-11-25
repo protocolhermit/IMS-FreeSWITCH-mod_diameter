@@ -6,6 +6,9 @@
 #include <freeDiameter/libfdcore.h>
 #include "dm_config.h"
 
+/* err_detail value when encoding fails for a non-template reason (stack error) */
+#define DM_ERR_INTERNAL "freediameter-internal"
+
 /* Builds a new request from the command template. Values: overrides event header
  * first (may be NULL), then channel variable (channel may be NULL).
  * On SWITCH_STATUS_FALSE with *err_detail set: missing mandatory AVP;

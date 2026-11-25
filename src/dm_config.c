@@ -1,4 +1,13 @@
 #include "dm_config.h"
+#include "dm_num.h"
+
+static int cfg_u32(const char *s, uint32_t *out)
+{
+	uint64_t v;
+	if (zstr(s) || dm_parse_u64(s, &v, UINT32_MAX)) return -1;
+	*out = (uint32_t)v;
+	return 0;
+}
 
 static int str_to_basetype(const char *s, enum dict_avp_basetype *out)
 {
@@ -56,8 +65,11 @@ static void process_defines(switch_xml_t dict_xml)
 			continue;	/* dictionary already knows it; dictionary wins */
 		}
 		memset(&ad, 0, sizeof(ad));
-		ad.avp_code = (uint32_t)strtoul(code, NULL, 10);
-		ad.avp_vendor = vendor ? (uint32_t)strtoul(vendor, NULL, 10) : 0;
+		if (cfg_u32(code, &ad.avp_code) || (vendor && cfg_u32(vendor, &ad.avp_vendor))) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "diameter: define '%s': code/vendor-id must be unsigned 32-bit integers, skipping\n", name);
+			continue;
+		}
 		ad.avp_name = (char *)name;
 		ad.avp_flag_mask = AVP_FLAG_VENDOR | AVP_FLAG_MANDATORY;
 		ad.avp_flag_val = (ad.avp_vendor ? AVP_FLAG_VENDOR : 0) | AVP_FLAG_MANDATORY;
@@ -136,6 +148,11 @@ static dm_avp_tmpl_t *parse_avp_list(switch_xml_t parent, int *err)
 			}
 			t->children = parse_avp_list(x, err);
 			if (*err) return head;
+		} else if (t->basetype == AVP_TYPE_GROUPED) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+							  "diameter: Grouped AVP '%s' needs child <avp> elements\n", name);
+			*err = 1;
+			return head;
 		} else if (t->source == DM_SRC_NONE) {
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
 							  "diameter: leaf AVP '%s' needs source=\"var|const\"\n", name);
@@ -211,7 +228,13 @@ dm_config_t *dm_config_load(void)
 			const char *name = switch_xml_attr_soft(param, "name");
 			const char *val = switch_xml_attr_soft(param, "value");
 			if (!strcasecmp(name, "freediameter-config")) c->freediameter_conf = strdup(val);
-			else if (!strcasecmp(name, "default-timeout-ms")) c->default_timeout_ms = (uint32_t)strtoul(val, NULL, 10);
+			else if (!strcasecmp(name, "default-timeout-ms")) {
+					if (cfg_u32(val, &c->default_timeout_ms) || !c->default_timeout_ms) {
+						switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+										  "diameter: default-timeout-ms '%s' must be a positive integer\n", val);
+						goto fail;
+					}
+				}
 		}
 	}
 
@@ -234,13 +257,29 @@ dm_config_t *dm_config_load(void)
 								  "diameter: <application> needs id/name/dest-realm\n");
 				goto fail;
 			}
-			app = calloc(1, sizeof(*app));
-			switch_assert(app);
-			app->next = c->apps;
-			c->apps = app;
-			app->name = strdup(name);
-			app->id = (uint32_t)strtoul(id, NULL, 10);
-			app->vendor_id = vendor ? (uint32_t)strtoul(vendor, NULL, 10) : 0;
+			{
+				uint32_t aid, avendor = 0;
+				dm_application_t *o;
+				if (cfg_u32(id, &aid) || (vendor && cfg_u32(vendor, &avendor))) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+									  "diameter: application '%s': id/vendor-id must be unsigned 32-bit integers\n", name);
+					goto fail;
+				}
+				for (o = c->apps; o; o = o->next) {
+					if (o->id == aid || !strcasecmp(o->name, name)) {
+						switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+										  "diameter: duplicate application name/id '%s'/%u\n", name, aid);
+						goto fail;
+					}
+				}
+				app = calloc(1, sizeof(*app));
+				switch_assert(app);
+				app->next = c->apps;
+				c->apps = app;
+				app->name = strdup(name);
+				app->id = aid;
+				app->vendor_id = avendor;
+			}
 			app->dest_realm = strdup(realm);
 			{
 				/* Base accounting (Rf, app 3) uses Acct-Application-Id; default on for id 3 */
@@ -275,12 +314,28 @@ dm_config_t *dm_config_load(void)
 									  "diameter: <command> needs code/name\n");
 					goto fail;
 				}
-				cmd = calloc(1, sizeof(*cmd));
-				switch_assert(cmd);
-				cmd->next = app->commands;
-				app->commands = cmd;
-				cmd->name = strdup(cname);
-				cmd->code = (uint32_t)strtoul(ccode, NULL, 10);
+				{
+					uint32_t code;
+					dm_command_t *o;
+					if (cfg_u32(ccode, &code)) {
+						switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+										  "diameter: command '%s': code '%s' is not an unsigned 32-bit integer\n", cname, ccode);
+						goto fail;
+					}
+					for (o = app->commands; o; o = o->next) {
+						if (o->code == code || !strcasecmp(o->name, cname)) {
+							switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+											  "diameter: duplicate command name/code '%s'/%u in %s\n", cname, code, app->name);
+							goto fail;
+						}
+					}
+					cmd = calloc(1, sizeof(*cmd));
+					switch_assert(cmd);
+					cmd->next = app->commands;
+					app->commands = cmd;
+					cmd->name = strdup(cname);
+					cmd->code = code;
+				}
 				{
 					const char *ar = switch_xml_attr(cx, "answer-result");
 					if (!zstr(ar)) cmd->answer_result = strdup(ar);

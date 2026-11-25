@@ -516,6 +516,8 @@ After a (non-fire-and-forget) `diameter_request` returns, the channel has:
 | `TIMEOUT` | No answer within the timeout | — |
 | `SEND_FAILED` | The stack refused the dispatch outright | — |
 | `LOCAL_MISSING_AVP` | A `mandatory="true"` variable was unset; **nothing was sent** | `diameter_error_detail` = the offending AVP name |
+| `LOCAL_ENCODE_ERROR` | freeDiameter failed while building the request (not a template problem); nothing was sent | `diameter_error_detail` = `freediameter-internal` |
+| `LOCAL_BAD_REQUEST` | Missing/unknown `app=`/`command=` in `diameter_request` | `diameter_error_detail` = reason |
 
 Two deliberate design points beginners trip over:
 
