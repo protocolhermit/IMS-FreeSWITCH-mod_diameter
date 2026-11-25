@@ -37,94 +37,133 @@ static int add_u32_avp(msg_or_avp *parent, struct dict_object *model, uint32_t u
 	return 0;
 }
 
-static const char *lookup_value(dm_avp_tmpl_t *t, switch_channel_t *channel, switch_event_t *overrides)
+#define DM_MAX_REPEAT 64   /* cap on repeat="true" iterations */
+
+static const char *lookup_value(dm_avp_tmpl_t *t, switch_channel_t *channel, switch_event_t *overrides,
+								const char *sfx)
 {
 	const char *v = NULL;
+	char name[256];
 	if (t->source == DM_SRC_CONST) return t->value;
 	if (t->source != DM_SRC_VAR) return NULL;
-	if (overrides) v = switch_event_get_header(overrides, t->value);
-	if (!v && channel) v = switch_channel_get_variable(channel, t->value);
+	snprintf(name, sizeof(name), "%s%s", t->value, sfx);
+	if (overrides) v = switch_event_get_header(overrides, name);
+	if (!v && channel) v = switch_channel_get_variable(channel, name);
 	return v;
 }
 
 static switch_status_t encode_list(dm_avp_tmpl_t *list, msg_or_avp *parent,
 								   switch_channel_t *channel, switch_event_t *overrides,
-								   int *added, char **err)
+								   const char *sfx, int enforce, int *added, int *varhits, char **err);
+
+/* Encodes one occurrence of t under parent. *emitted=1 if an AVP was added.
+ * require_hit (repeat iterations > 1): only emit if a variable actually supplied a value. */
+static switch_status_t encode_one(dm_avp_tmpl_t *t, msg_or_avp *parent,
+								  switch_channel_t *channel, switch_event_t *overrides,
+								  const char *sfx, int enforce, int require_hit,
+								  int *emitted, int *varhits, char **err)
 {
-	dm_avp_tmpl_t *t;
+	struct avp *avp = NULL;
 
-	for (t = list; t; t = t->next) {
-		struct avp *avp = NULL;
-
-		if (t->children) {
-			int child_added = 0;
-			if (fd_msg_avp_new(t->dict_avp, 0, &avp) != 0) goto fderr;
-			if (encode_list(t->children, avp, channel, overrides, &child_added, err) != SWITCH_STATUS_SUCCESS) {
-				fd_msg_free(avp);
+	*emitted = 0;
+	if (t->children) {
+		int child_added = 0, hits = 0;
+		if (fd_msg_avp_new(t->dict_avp, 0, &avp) != 0) goto fderr;
+		if (encode_list(t->children, avp, channel, overrides, sfx, enforce, &child_added, &hits, err) != SWITCH_STATUS_SUCCESS) {
+			fd_msg_free(avp);
+			return SWITCH_STATUS_FALSE;
+		}
+		if (!child_added || (require_hit && !hits)) {
+			fd_msg_free(avp);
+			if (!child_added && t->mandatory && enforce) {
+				*err = strdup(t->name);
 				return SWITCH_STATUS_FALSE;
 			}
-			if (!child_added) {
-				fd_msg_free(avp);
-				if (t->mandatory) {
-					*err = strdup(t->name);
-					return SWITCH_STATUS_FALSE;
-				}
-				continue;
-			}
-			if (fd_msg_avp_add(parent, MSG_BRW_LAST_CHILD, avp) != 0) {
-				fd_msg_free(avp);
-				goto fderr;
-			}
-			(*added)++;
-		} else {
-			const char *v = lookup_value(t, channel, overrides);
-			union avp_value val;
-
-			if (!v) {
-				if (t->mandatory) {
-					*err = strdup(t->name);
-					return SWITCH_STATUS_FALSE;
-				}
-				continue;
-			}
-			memset(&val, 0, sizeof(val));
-			{
-				char *end = NULL;
-				int64_t sv = 0;
-				uint64_t uv = 0;
-				int bad = 0;
-				errno = 0;
-				/* numeric types: reject empty/junk/out-of-range/negative-unsigned instead of
-				 * silently sending a wrapped value (see dm_num.h) */
-				switch (t->basetype) {
-				case AVP_TYPE_OCTETSTRING: val.os.data = (uint8_t *)v; val.os.len = strlen(v); break;
-				case AVP_TYPE_INTEGER32:   bad = dm_parse_i64(v, &sv, INT32_MIN, INT32_MAX); val.i32 = (int32_t)sv; break;
-				case AVP_TYPE_INTEGER64:   bad = dm_parse_i64(v, &sv, INT64_MIN, INT64_MAX); val.i64 = sv; break;
-				case AVP_TYPE_UNSIGNED32:  bad = dm_parse_u64(v, &uv, UINT32_MAX); val.u32 = (uint32_t)uv; break;
-				case AVP_TYPE_UNSIGNED64:  bad = dm_parse_u64(v, &uv, UINT64_MAX); val.u64 = uv; break;
-				case AVP_TYPE_FLOAT32:     val.f32 = strtof(v, &end); break;
-				case AVP_TYPE_FLOAT64:     val.f64 = strtod(v, &end); break;
-				default: continue;
-				}
-				if (bad || (end && (end == v || *end != '\0' || errno == ERANGE))) {
-					*err = strdup(t->name);
-					return SWITCH_STATUS_FALSE;
-				}
-			}
-			if (fd_msg_avp_new(t->dict_avp, 0, &avp) != 0) goto fderr;
-			if (fd_msg_avp_setvalue(avp, &val) != 0 ||
-				fd_msg_avp_add(parent, MSG_BRW_LAST_CHILD, avp) != 0) {
-				fd_msg_free(avp);
-				goto fderr;
-			}
-			(*added)++;
+			return SWITCH_STATUS_SUCCESS;
 		}
+		if (fd_msg_avp_add(parent, MSG_BRW_LAST_CHILD, avp) != 0) {
+			fd_msg_free(avp);
+			goto fderr;
+		}
+		*varhits += hits;
+		*emitted = 1;
+		return SWITCH_STATUS_SUCCESS;
+	} else {
+		const char *v = lookup_value(t, channel, overrides, sfx);
+		union avp_value val;
+		char *end = NULL;
+		int64_t sv = 0;
+		uint64_t uv = 0;
+		int bad = 0;
+
+		if (!v) {
+			if (t->mandatory && enforce) {
+				*err = strdup(t->name);
+				return SWITCH_STATUS_FALSE;
+			}
+			return SWITCH_STATUS_SUCCESS;
+		}
+		memset(&val, 0, sizeof(val));
+		errno = 0;
+		/* numeric types: reject empty/junk/out-of-range/negative-unsigned instead of
+		 * silently sending a wrapped value (see dm_num.h) */
+		switch (t->basetype) {
+		case AVP_TYPE_OCTETSTRING: val.os.data = (uint8_t *)v; val.os.len = strlen(v); break;
+		case AVP_TYPE_INTEGER32:   bad = dm_parse_i64(v, &sv, INT32_MIN, INT32_MAX); val.i32 = (int32_t)sv; break;
+		case AVP_TYPE_INTEGER64:   bad = dm_parse_i64(v, &sv, INT64_MIN, INT64_MAX); val.i64 = sv; break;
+		case AVP_TYPE_UNSIGNED32:  bad = dm_parse_u64(v, &uv, UINT32_MAX); val.u32 = (uint32_t)uv; break;
+		case AVP_TYPE_UNSIGNED64:  bad = dm_parse_u64(v, &uv, UINT64_MAX); val.u64 = uv; break;
+		case AVP_TYPE_FLOAT32:     val.f32 = strtof(v, &end); break;
+		case AVP_TYPE_FLOAT64:     val.f64 = strtod(v, &end); break;
+		default: return SWITCH_STATUS_SUCCESS;
+		}
+		if (bad || (end && (end == v || *end != '\0' || errno == ERANGE))) {
+			*err = strdup(t->name);
+			return SWITCH_STATUS_FALSE;
+		}
+		if (fd_msg_avp_new(t->dict_avp, 0, &avp) != 0) goto fderr;
+		if (fd_msg_avp_setvalue(avp, &val) != 0 ||
+			fd_msg_avp_add(parent, MSG_BRW_LAST_CHILD, avp) != 0) {
+			fd_msg_free(avp);
+			goto fderr;
+		}
+		if (t->source == DM_SRC_VAR) (*varhits)++;
+		*emitted = 1;
+		return SWITCH_STATUS_SUCCESS;
 	}
-	return SWITCH_STATUS_SUCCESS;
 
 fderr:
 	*err = strdup(DM_ERR_INTERNAL);
 	return SWITCH_STATUS_FALSE;
+}
+
+/* sfx: variable-name suffix of the enclosing repeat iteration ("" , "_2", ...).
+ * enforce: mandatory="true" is checked (off for repeat iterations > 1).
+ * varhits: number of variable-sourced leaves that supplied a value. */
+static switch_status_t encode_list(dm_avp_tmpl_t *list, msg_or_avp *parent,
+								   switch_channel_t *channel, switch_event_t *overrides,
+								   const char *sfx, int enforce, int *added, int *varhits, char **err)
+{
+	dm_avp_tmpl_t *t;
+
+	for (t = list; t; t = t->next) {
+		int emitted = 0, i;
+		char isfx[64];
+
+		if (encode_one(t, parent, channel, overrides, sfx, enforce, 0, &emitted, varhits, err) != SWITCH_STATUS_SUCCESS)
+			return SWITCH_STATUS_FALSE;
+		if (emitted) (*added)++;
+		if (!t->repeat || !emitted) continue;
+		/* repeat: <var>, <var>_2, <var>_3 ... (same naming as decoded repeats) until a gap */
+		for (i = 2; i <= DM_MAX_REPEAT; i++) {
+			snprintf(isfx, sizeof(isfx), "%s_%d", sfx, i);
+			if (encode_one(t, parent, channel, overrides, isfx, 0, 1, &emitted, varhits, err) != SWITCH_STATUS_SUCCESS)
+				return SWITCH_STATUS_FALSE;
+			if (!emitted) break;
+			(*added)++;
+		}
+	}
+	return SWITCH_STATUS_SUCCESS;
 }
 
 switch_status_t dm_codec_encode(dm_config_t *cfg, dm_application_t *app, dm_command_t *cmd,
@@ -133,7 +172,7 @@ switch_status_t dm_codec_encode(dm_config_t *cfg, dm_application_t *app, dm_comm
 {
 	struct msg *m = NULL;
 	struct msg_hdr *hdr = NULL;
-	int added = 0;
+	int added = 0, varhits = 0;
 
 	*err_detail = NULL;
 	if (fd_msg_new(cmd->dict_cmd_req, MSGFL_ALLOC_ETEID, &m) != 0) {
@@ -173,7 +212,7 @@ switch_status_t dm_codec_encode(dm_config_t *cfg, dm_application_t *app, dm_comm
 		if (add_u32_avp(m, app->acct ? cfg->cache.acct_app_id : cfg->cache.auth_app_id, app->id) != 0) goto fail;
 	}
 
-	if (encode_list(cmd->avps, m, channel, overrides, &added, err_detail) != SWITCH_STATUS_SUCCESS) {
+	if (encode_list(cmd->avps, m, channel, overrides, "", 1, &added, &varhits, err_detail) != SWITCH_STATUS_SUCCESS) {
 		fd_msg_free(m);
 		return SWITCH_STATUS_FALSE;
 	}
@@ -236,6 +275,8 @@ static void walk_avps(msg_or_avp *parent, const char *prefix, switch_event_t *ev
 			} else if (ah->avp_value) {
 				char vbuf[1024];
 				char *vptr = vbuf;
+				const uint8_t *bin = NULL;   /* set when the octets look binary: also emit -hex */
+				size_t binlen = 0;
 				switch (ad.avp_basetype) {
 				case AVP_TYPE_OCTETSTRING: {
 					/* ponytail: embedded NULs truncate; fine for signalling payloads.
@@ -257,6 +298,18 @@ static void walk_avps(msg_or_avp *parent, const char *prefix, switch_event_t *ev
 					}
 					memcpy(vptr, ah->avp_value->os.data, n);
 					vptr[n] = '\0';
+					{
+						/* NUL or control bytes (other than \t \r \n) => not text: the C-string value
+						 * is truncated/mangled, so also publish the full bytes as hex */
+						size_t k;
+						for (k = 0; k < n; k++) {
+							uint8_t ch = ah->avp_value->os.data[k];
+							if (ch == 0 || (ch < 0x20 && ch != '\t' && ch != '\r' && ch != '\n')) {
+								bin = ah->avp_value->os.data; binlen = n;
+								break;
+							}
+						}
+					}
 					break;
 				}
 				case AVP_TYPE_INTEGER32:  snprintf(vbuf, sizeof(vbuf), "%d", ah->avp_value->i32); break;
@@ -267,7 +320,20 @@ static void walk_avps(msg_or_avp *parent, const char *prefix, switch_event_t *ev
 				case AVP_TYPE_FLOAT64:    snprintf(vbuf, sizeof(vbuf), "%.17g", ah->avp_value->f64); break;
 				default: vbuf[0] = '\0'; break;
 				}
-				add_avp_header(ev, flat, vptr, NULL, 0);
+				{
+					char fn[512];
+					add_avp_header(ev, flat, vptr, fn, sizeof(fn));
+					if (bin) {
+						char *hex = malloc(binlen * 2 + 1), hname[520];
+						if (hex) {
+							size_t k;
+							for (k = 0; k < binlen; k++) snprintf(hex + k * 2, 3, "%02x", bin[k]);
+							snprintf(hname, sizeof(hname), "AVP-%s-hex", fn);
+							switch_event_add_header_string(ev, SWITCH_STACK_BOTTOM, hname, hex);
+							free(hex);
+						}
+					}
+				}
 				if (vptr != vbuf) free(vptr);
 			}
 		} else {

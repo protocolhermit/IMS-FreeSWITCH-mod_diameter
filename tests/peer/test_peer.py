@@ -1,6 +1,6 @@
 """Scripted HSS/OCS test peer for mod_diameter integration tests.
 
-Usage: test_peer.py [normal|silent|error|pnr|bigdata|ro_once|inbound]
+Usage: test_peer.py [normal|silent|error|pnr|bigdata|binary|ro_once|inbound]
 """
 import logging
 import signal
@@ -25,6 +25,9 @@ MODE = sys.argv[1] if len(sys.argv) > 1 else "normal"
 SH_USER_DATA = (b"<Sh-Data><RepositoryData><ServiceIndication>mmtel"
                 b"</ServiceIndication></RepositoryData></Sh-Data>")
 
+# NUL + control bytes: not text, must also come back as -hex; CR/LF must be sanitized in the channel var
+SH_USER_DATA_BINARY = b"line1\r\nline2\x00\x01end"
+
 SH_USER_DATA_BIG = (b"<Sh-Data><RepositoryData><ServiceIndication>mmtel"
                     b"</ServiceIndication><Filler>" + b"A" * 4000 +
                     b"</Filler><End>MARKER_END_4K</End></RepositoryData></Sh-Data>")
@@ -32,6 +35,7 @@ SH_USER_DATA_BIG = (b"<Sh-Data><RepositoryData><ServiceIndication>mmtel"
 
 def handle_sh(app, message):
     print("Sh request received", flush=True)
+    print(f"Sh UDR data-refs {sum(1 for a in message.avps if a.code == 703)}", flush=True)
     if MODE == "silent":
         return None                          # let the client time out
     if MODE == "error":
@@ -41,7 +45,7 @@ def handle_sh(app, message):
         answer.user_data = SH_USER_DATA_BIG
         return answer
     answer = app.generate_answer(message, result_code=E_RESULT_CODE_DIAMETER_SUCCESS)
-    answer.user_data = SH_USER_DATA
+    answer.user_data = SH_USER_DATA_BINARY if MODE == "binary" else SH_USER_DATA
     return answer
 
 
@@ -66,6 +70,7 @@ def handle_ro(app, message):
     global RO_COUNT
     RO_COUNT += 1
     print("Ro request received", flush=True)
+    print(f"Ro Subscription-Id count {sum(1 for a in message.avps if a.code == 443)}", flush=True)
     if MODE == "ro_once" and RO_COUNT > 1:
         return None                          # first CCR answered, later ones time out
     answer = app.generate_answer(message, result_code=E_RESULT_CODE_DIAMETER_SUCCESS)

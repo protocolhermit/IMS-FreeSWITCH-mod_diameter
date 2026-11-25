@@ -71,8 +71,19 @@ static void process_defines(switch_xml_t dict_xml)
 			continue;
 		}
 		ad.avp_name = (char *)name;
-		ad.avp_flag_mask = AVP_FLAG_VENDOR | AVP_FLAG_MANDATORY;
-		ad.avp_flag_val = (ad.avp_vendor ? AVP_FLAG_VENDOR : 0) | AVP_FLAG_MANDATORY;
+		{
+			/* m-bit: must (default; M set) | may (not checked on receive, clear when sent) | must-not */
+			const char *mb = switch_xml_attr_soft(d, "m-bit");
+			int must = zstr(mb) || !strcasecmp(mb, "must");
+			int may = !zstr(mb) && !strcasecmp(mb, "may");
+			if (!must && !may && strcasecmp(mb, "must-not")) {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+								  "diameter: define '%s': bad m-bit '%s' (must|may|must-not), skipping\n", name, mb);
+				continue;
+			}
+			ad.avp_flag_mask = AVP_FLAG_VENDOR | (may ? 0 : AVP_FLAG_MANDATORY);
+			ad.avp_flag_val = (ad.avp_vendor ? AVP_FLAG_VENDOR : 0) | (must ? AVP_FLAG_MANDATORY : 0);
+		}
 		if (str_to_basetype(btype, &ad.avp_basetype) != 0) {
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
 							  "diameter: bad base-type '%s' for define '%s', skipping\n", btype, name);
@@ -123,6 +134,7 @@ static dm_avp_tmpl_t *parse_avp_list(switch_xml_t parent, int *err)
 		tail = &t->next;
 		t->name = strdup(name);
 		t->mandatory = switch_true(switch_xml_attr_soft(x, "mandatory"));
+		t->repeat = switch_true(switch_xml_attr_soft(x, "repeat"));
 
 		if (fd_dict_search(fd_g_config->cnf_dict, DICT_AVP, AVP_BY_NAME_ALL_VENDORS,
 						   (void *)name, &t->dict_avp, ENOENT) != 0 || !t->dict_avp) {
@@ -148,6 +160,11 @@ static dm_avp_tmpl_t *parse_avp_list(switch_xml_t parent, int *err)
 			}
 			t->children = parse_avp_list(x, err);
 			if (*err) return head;
+		} else if (t->repeat && t->source != DM_SRC_VAR) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+							  "diameter: AVP '%s': repeat needs source=\"var\" or child <avp> elements\n", name);
+			*err = 1;
+			return head;
 		} else if (t->basetype == AVP_TYPE_GROUPED) {
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
 							  "diameter: Grouped AVP '%s' needs child <avp> elements\n", name);
@@ -222,12 +239,14 @@ dm_config_t *dm_config_load(void)
 	c = calloc(1, sizeof(*c));
 	switch_assert(c);
 	c->default_timeout_ms = 5000;
+	c->sanitize_crlf = 1;
 
 	if ((settings = switch_xml_child(cfg, "settings"))) {
 		for (param = switch_xml_child(settings, "param"); param; param = param->next) {
 			const char *name = switch_xml_attr_soft(param, "name");
 			const char *val = switch_xml_attr_soft(param, "value");
-			if (!strcasecmp(name, "freediameter-config")) c->freediameter_conf = strdup(val);
+			if (!strcasecmp(name, "sanitize-crlf")) c->sanitize_crlf = switch_true(val);
+			else if (!strcasecmp(name, "log-avp-values")) c->log_avp_values = switch_true(val);
 			else if (!strcasecmp(name, "default-timeout-ms")) {
 					if (cfg_u32(val, &c->default_timeout_ms) || !c->default_timeout_ms) {
 						switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
@@ -339,6 +358,14 @@ dm_config_t *dm_config_load(void)
 				{
 					const char *ar = switch_xml_attr(cx, "answer-result");
 					if (!zstr(ar)) cmd->answer_result = strdup(ar);
+				{
+					const char *at = switch_xml_attr(cx, "answer-timeout-ms");
+					if (at && (cfg_u32(at, &cmd->answer_timeout_ms) || cmd->answer_timeout_ms > 10000)) {
+						switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+										  "diameter: command %s: answer-timeout-ms '%s' must be 0..10000\n", cname, at);
+						goto fail;
+					}
+				}
 				}
 				if (bootstrap_command(app, cmd) != 0) {
 					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
@@ -371,9 +398,6 @@ void dm_config_free(dm_config_t *c)
 	while (a) {
 		dm_application_t *anext = a->next;
 		dm_command_t *m = a->commands;
-		if (a->disp_hdl) {
-			fd_disp_unregister(&a->disp_hdl, NULL);
-		}
 		while (m) {
 			dm_command_t *mnext = m->next;
 			free_avp_list(m->avps);
@@ -387,7 +411,6 @@ void dm_config_free(dm_config_t *c)
 		free(a);
 		a = anext;
 	}
-	switch_safe_free(c->freediameter_conf);
 	free(c);
 }
 

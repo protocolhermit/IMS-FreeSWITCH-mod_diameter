@@ -40,7 +40,7 @@
         <define name="User-Identity"   code="700" vendor-id="10415" base-type="grouped"/>
         <define name="MSISDN"          code="701" vendor-id="10415" base-type="octetstring"/>
         <define name="User-Data"       code="606" vendor-id="10415" base-type="octetstring"/>
-        <define name="Sh-User-Data"    code="702" vendor-id="10415" base-type="octetstring"/>
+        <define name="Sh-User-Data"    code="702" vendor-id="10415" base-type="octetstring" m-bit="may"/>
         <define name="Data-Reference"  code="703" vendor-id="10415" base-type="integer32"/>
         <define name="Public-Identity" code="601" vendor-id="10415" base-type="octetstring"/>
       </dictionary>
@@ -51,10 +51,11 @@
               <avp name="Public-Identity" source="var" value="sip_to_uri" mandatory="true"/>
             </avp>
             <avp name="Data-Reference" source="const" value="0" mandatory="true"/>
+            <avp name="Data-Reference" source="var" value="sh_data_ref" repeat="true"/>
             <avp name="Auth-Session-State" source="const" value="1" mandatory="true"/>
           </command>
           <command code="309" name="PNR"/>
-          <command code="307" name="PUR" answer-result="DIAMETER_UNABLE_TO_COMPLY"/>
+          <command code="307" name="PUR" answer-result="DIAMETER_UNABLE_TO_COMPLY" answer-timeout-ms="3000"/>
         </application>
         <application id="3" name="Rf" dest-realm="mmtel.test">
           <command code="271" name="ACR">
@@ -67,7 +68,7 @@
             <avp name="Service-Context-Id" source="const" value="32260@3gpp.org" mandatory="true"/>
             <avp name="CC-Request-Type" source="var" value="cc_request_type" mandatory="true"/>
             <avp name="CC-Request-Number" source="var" value="cc_request_number" mandatory="true"/>
-            <avp name="Subscription-Id">
+            <avp name="Subscription-Id" repeat="true">
               <avp name="Subscription-Id-Type" source="const" value="0"/>
               <avp name="Subscription-Id-Data" source="var" value="caller_id_number"/>
             </avp>
@@ -89,6 +90,7 @@
           <action application="set" data="sip_to_uri=sip:alice@ims.test"/>
           <action application="diameter_request" data="app=Sh command=UDR"/>
           <action application="log" data="NOTICE DM_TEST ext=9001 result=${diameter_result} code=${diameter_result_code} data=${diameter_avp_User-Data}"/>
+          <action application="log" data="NOTICE DM_TEST ext=9001 class=${diameter_result_class} code=${diameter_result_code} hex=${diameter_avp_User-Data-hex}"/>
         </condition>
       </extension>
       <extension name="ro_ccr">
@@ -145,6 +147,18 @@
           <action application="set" data="cc_request_number=-1"/>
           <action application="diameter_request" data="app=Ro command=CCR"/>
           <action application="log" data="NOTICE DM_TEST ext=9009 result=${diameter_result} detail=${diameter_error_detail}"/>
+        </condition>
+      </extension>
+      <extension name="ro_repeat">
+        <condition field="destination_number" expression="^9010$">
+          <action application="answer"/>
+          <action application="set" data="cc_request_type=1"/>
+          <action application="set" data="cc_request_number=0"/>
+          <action application="set" data="caller_id_number=1001"/>
+          <action application="set" data="caller_id_number_2=1002"/>
+          <action application="set" data="caller_id_number_3=1003"/>
+          <action application="diameter_request" data="app=Ro command=CCR"/>
+          <action application="log" data="NOTICE DM_TEST ext=9010 result=${diameter_result} class=${diameter_result_class}"/>
         </condition>
       </extension>
       <extension name="rf_acr">

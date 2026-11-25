@@ -14,6 +14,7 @@ typedef struct dm_avp_tmpl {
 	dm_avp_source_t source;
 	char *value;                    /* channel-variable name or const literal */
 	int mandatory;
+	int repeat;                     /* emit one AVP per <var>, <var>_2, <var>_3 ... */
 	struct dm_avp_tmpl *children;   /* non-NULL => grouped */
 	struct dm_avp_tmpl *next;
 } dm_avp_tmpl_t;
@@ -23,6 +24,7 @@ typedef struct dm_command {
 	uint32_t code;
 	struct dict_object *dict_cmd_req;
 	char *answer_result;            /* result name for inbound requests; NULL = DIAMETER_SUCCESS */
+	uint32_t answer_timeout_ms;     /* >0: wait this long for `diameter answer`, else answer_result */
 	dm_avp_tmpl_t *avps;
 	struct dm_command *next;
 } dm_command_t;
@@ -34,7 +36,6 @@ typedef struct dm_application {
 	int acct;                       /* 1 = carry Acct-Application-Id (Rf/base accounting) */
 	char *dest_realm;
 	struct dict_object *dict_app;
-	struct disp_hdl *disp_hdl;      /* set by server mode (Task 9), else NULL */
 	dm_command_t *commands;
 	struct dm_application *next;
 } dm_application_t;
@@ -49,8 +50,9 @@ typedef struct dm_dict_cache {
 } dm_dict_cache_t;
 
 typedef struct dm_config {
-	char *freediameter_conf;
 	uint32_t default_timeout_ms;    /* default 5000 */
+	int sanitize_crlf;              /* replace CR/LF in AVP values copied to channel vars (default 1) */
+	int log_avp_values;             /* DEBUG-log AVP values, not just names (default 0: may hold subscriber data) */
 	dm_application_t *apps;
 	dm_dict_cache_t cache;
 } dm_config_t;

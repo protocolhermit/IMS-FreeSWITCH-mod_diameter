@@ -32,6 +32,10 @@ int main(void)
 	CHECK(dm_parse_u64("4294967295", &uv, UINT32_MAX) == 0 && uv == 4294967295ULL);
 	CHECK(dm_parse_i64("-42", &sv, INT32_MIN, INT32_MAX) == 0 && sv == -42);
 
+	CHECK(!strcmp(dm_rc_class(2001), "SUCCESS") && !strcmp(dm_rc_class(3002), "PROTOCOL_ERROR"));
+	CHECK(!strcmp(dm_rc_class(4012), "TRANSIENT_FAILURE") && !strcmp(dm_rc_class(5012), "PERMANENT_FAILURE"));
+	CHECK(!strcmp(dm_rc_class(1001), "INFORMATIONAL") && !strcmp(dm_rc_class(0), "UNKNOWN") && !strcmp(dm_rc_class(9999), "UNKNOWN"));
+
 	puts(fails ? "FAILED" : "test_num: all passed");
 	return fails != 0;
 }

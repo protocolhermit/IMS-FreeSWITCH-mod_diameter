@@ -166,3 +166,38 @@ tests/run_valgrind.sh             # valgrind leak gate for one Sh round-trip
    for session-based Ro charging (CCR-I/U/T must share one Session-Id per RFC 4006). Answers mirror
    it back as `diameter_avp_Session-Id`, so a script can capture the CCR-I's Session-Id and set
    `diameter_session_id` before CCR-U/T. When unset, each request gets a fresh generated Session-Id.
+
+## Repeated AVPs (`repeat="true"`)
+
+An `<avp ... repeat="true">` (leaf with `source="var"`, or grouped) is emitted once per
+variable `name`, `name_2`, `name_3`, … — the same suffixing the decoder uses — and stops at the
+first gap (max 64). In a repeated group, every `var` child is suffixed the same way, so
+`caller_id_number`, `caller_id_number_2` fill successive `Subscription-Id`s. `mandatory` is only
+enforced for the first occurrence.
+
+## Choosing the answer to an inbound request
+
+By default inbound requests are answered immediately (`answer-result`, default
+`DIAMETER_SUCCESS`). Add `answer-timeout-ms="N"` (1–10000) to a `<command>` and the answer is held
+for up to N ms: the `diameter::request` event then carries `DM-Request-Id`, and a script replies
+with
+
+```
+diameter answer id=<DM-Request-Id> result=<DIAMETER_RESULT_NAME>
+```
+
+(`-ERR` if the request already timed out). On timeout the `answer-result` default is sent. The wait
+occupies one freeDiameter dispatch thread, hence the 10 s cap.
+
+## Other result variables / settings
+
+| Name | Meaning |
+|------|---------|
+| `diameter_result_class` | `SUCCESS` \| `PROTOCOL_ERROR` \| `TRANSIENT_FAILURE` \| `PERMANENT_FAILURE` \| `INFORMATIONAL` \| `UNKNOWN` (from the Result-Code), `NO_ANSWER` (TIMEOUT/SEND_FAILED), `LOCAL_ERROR` (never sent). `diameter_result=OK` only means an answer arrived — check this (or `diameter_result_code`) for grant/deny |
+| `diameter_avp_<name>-hex` | Added next to any OctetString containing NUL/control bytes (the plain value stops at the first NUL) |
+| `sanitize-crlf` (setting, default `true`) | CR/LF in AVP values copied to channel variables become spaces, so they can't split a SIP header |
+| `log-avp-values` (setting, default `false`) | DEBUG log prints AVP values (may be subscriber data), not just names |
+| `<define m-bit="must\|may\|must-not">` | M-bit rule for a defined AVP (default `must`) |
+
+Reload (`diameter reload`) keeps the existing dispatch handlers, so inbound requests are never
+dropped during a reload; removing an application from the config makes it answer `3001`.

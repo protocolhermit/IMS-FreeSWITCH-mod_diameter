@@ -35,14 +35,17 @@ scenario_sh_ok() {
 	start_peer normal; start_fs
 	call 9001
 	expect_log "DM_TEST ext=9001 result=OK code=2001" "Sh UDR happy path"
+	expect_log "ext=9001 class=SUCCESS code=2001" "result class SUCCESS for 2001"
 	expect_log "ServiceIndication" "Sh User-Data payload decoded"
 	stop_fs; stop_peer
 }
 
 scenario_sh_bigdata() {
 	start_peer bigdata; start_fs
-	call 9001
-	expect_log "MARKER_END_4K" "4KB Sh User-Data decoded without truncation"
+	# the dialplan log action truncates at ~2KB, so read the full value through the API
+	$FS_CLI -x "diameter request app=Sh command=UDR avp:sip_to_uri=sip:bob@ims.test" > /tmp/dm_fs/big_out.txt 2>&1
+	if grep -q "MARKER_END_4K" /tmp/dm_fs/big_out.txt; then PASS=$((PASS+1)); echo "PASS: 4KB Sh User-Data decoded without truncation";
+	else FAIL=$((FAIL+1)); echo "FAIL: 4KB Sh User-Data truncated"; fi
 	stop_fs; stop_peer
 }
 
@@ -72,6 +75,7 @@ scenario_timeout() {
 	start_peer silent; start_fs
 	call 9001 8
 	expect_log "DM_TEST ext=9001 result=TIMEOUT" "silent peer -> TIMEOUT"
+	expect_log "ext=9001 class=NO_ANSWER code=[[:space:]]" "result class NO_ANSWER on timeout"
 	$FS_CLI -x "diameter request app=Sh command=UDR avp:sip_to_uri=sip:bob@ims.test timeout=1000" > /tmp/dm_fs/api_to.txt 2>&1
 	if grep -q "^-ERR TIMEOUT" /tmp/dm_fs/api_to.txt; then PASS=$((PASS+1)); echo "PASS: API timeout -> -ERR TIMEOUT";
 	else FAIL=$((FAIL+1)); echo "FAIL: API timeout (got: $(head -1 /tmp/dm_fs/api_to.txt))"; fi
@@ -82,6 +86,7 @@ scenario_error_code() {
 	start_peer error; start_fs
 	call 9001
 	expect_log "DM_TEST ext=9001 result=OK code=5012" "Diameter error answer -> OK + code"
+	expect_log "ext=9001 class=PERMANENT_FAILURE code=5012" "result class PERMANENT_FAILURE for 5012"
 	stop_fs; stop_peer
 }
 
@@ -138,6 +143,57 @@ scenario_input_validation() {
 	stop_fs; stop_peer
 }
 
+scenario_repeat() {
+	start_peer normal; start_fs
+	call 9010
+	expect_peer "Ro Subscription-Id count 3" "repeat=true grouped AVP: one Subscription-Id per var, var_2, var_3"
+	$FS_CLI -x "diameter request app=Sh command=UDR avp:sip_to_uri=sip:bob@ims.test avp:sh_data_ref=10 avp:sh_data_ref_2=11 avp:sh_data_ref_4=99" >/dev/null 2>&1
+	expect_peer "Sh UDR data-refs 3" "repeat=true leaf AVP stops at first gap (const 0 + 10 + 11, not 99)"
+	stop_fs; stop_peer
+}
+
+scenario_binary() {
+	start_peer binary; start_fs
+	call 9001
+	expect_log "hex=6c696e65310d0a6c696e65320001656e64" "binary octetstring also published as -hex"
+	expect_log "data=line1  line2( |$)" "CR/LF replaced in channel variable"
+	stop_fs; stop_peer
+}
+
+scenario_answer_script() {
+	start_peer inbound
+	python3 "$DIR/esl_answer.py" DIAMETER_AUTHORIZATION_REJECTED >/tmp/dm_fs/esl_answer.log 2>&1 & local esl=$!
+	start_fs
+	sleep 9
+	expect_peer "PUR answer result 5003" "diameter answer: script chose the inbound answer"
+	grep -q "+OK" /tmp/dm_fs/esl_answer.log && { PASS=$((PASS+1)); echo "PASS: diameter answer API +OK"; } \
+		|| { FAIL=$((FAIL+1)); echo "FAIL: diameter answer API (got: $(cat /tmp/dm_fs/esl_answer.log))"; }
+	$FS_CLI -x "diameter answer id=999999 result=DIAMETER_SUCCESS" 2>&1 | grep -q "^-ERR no pending" \
+		&& { PASS=$((PASS+1)); echo "PASS: diameter answer unknown id -> -ERR"; } \
+		|| { FAIL=$((FAIL+1)); echo "FAIL: diameter answer unknown id"; }
+	kill $esl 2>/dev/null
+	stop_fs; stop_peer
+}
+
+# start FS with a deliberately broken diameter.conf; the module must refuse to load
+bad_conf() {   # $1=sed expr  $2=expected log regex  $3=label
+	rm -rf /tmp/dm_fs/badconf; cp -r "$DIR/fs_sandbox/conf" /tmp/dm_fs/badconf
+	sed -i "$1" /tmp/dm_fs/badconf/freeswitch.xml
+	DM_CONF=/tmp/dm_fs/badconf start_fs
+	expect_log "$2" "$3"
+	$FS_CLI -x "module_exists mod_diameter" 2>&1 | grep -q false \
+		&& { PASS=$((PASS+1)); echo "PASS: $3 -> module not loaded"; } \
+		|| { FAIL=$((FAIL+1)); echo "FAIL: $3 -> module still loaded"; }
+	stop_fs
+}
+
+scenario_bad_config() {
+	bad_conf 's/name="default-timeout-ms" value="5000"/name="default-timeout-ms" value="0"/' "default-timeout-ms '0' must be a positive integer" "zero timeout rejected"
+	bad_conf 's/code="307" name="PUR"/code="309" name="PUR"/' "duplicate command name/code" "duplicate command code rejected"
+	bad_conf 's/name="Data-Reference" source="const" value="0"/& repeat="true"/' "repeat needs" "repeat on const AVP rejected"
+	bad_conf 's/id="16777217" name="Sh"/id="notanumber" name="Sh"/' "must be unsigned 32-bit" "non-numeric application id rejected"
+}
+
 scenario_api() {
 	start_peer normal; start_fs
 	# SEND_FAILED path is not tested here — hard to trigger deterministically
@@ -162,7 +218,7 @@ scenario_api() {
 	stop_fs; stop_peer
 }
 
-ALL="sh_ok sh_bigdata missing_avp faf ro_ok timeout error_code peer_down pnr api stale_vars rf_acct inbound input_validation"
+ALL="repeat binary answer_script bad_config sh_ok sh_bigdata missing_avp faf ro_ok timeout error_code peer_down pnr api stale_vars rf_acct inbound input_validation"
 for s in ${*:-$ALL}; do "scenario_$s"; done
 echo "== $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

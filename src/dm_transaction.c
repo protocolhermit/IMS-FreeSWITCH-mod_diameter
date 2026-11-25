@@ -2,6 +2,8 @@
 #include "dm_codec.h"
 #include <pthread.h>
 
+volatile int dm_log_avp_values;   /* set from diameter.conf log-avp-values */
+
 struct dm_transaction {
 	pthread_mutex_t mu;
 	pthread_cond_t cond;
@@ -86,7 +88,9 @@ static void tx_finish(dm_transaction_t *tx, const char *result, struct msg *answ
 			switch_event_fire(&dup);
 		}
 		for (h = tx->decoded->headers; h; h = h->next) {
-			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "diameter: decoded %s=%s\n", h->name, h->value);
+			/* values can be subscriber data (MSISDN, User-Data): names only unless log-avp-values */
+			if (dm_log_avp_values) switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "diameter: decoded %s=%s\n", h->name, h->value);
+			else switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "diameter: decoded %s\n", h->name);
 		}
 	}
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,

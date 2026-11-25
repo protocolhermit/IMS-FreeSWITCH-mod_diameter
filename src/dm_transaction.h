@@ -17,4 +17,6 @@ const char *dm_tx_result(dm_transaction_t *tx);       /* "OK"|"TIMEOUT"|"SEND_FA
 switch_event_t *dm_tx_decoded(dm_transaction_t *tx);  /* NULL unless OK; owned by tx */
 void dm_tx_unref(dm_transaction_t *tx);
 
+extern volatile int dm_log_avp_values;
+
 #endif /* DM_TRANSACTION_H */

@@ -33,4 +33,17 @@ static inline int dm_parse_u64(const char *s, uint64_t *out, uint64_t max)
 	return 0;
 }
 
+/* RFC 6733 section 7.1 result-code class, for diameter_result_class */
+static inline const char *dm_rc_class(uint64_t rc)
+{
+	switch (rc / 1000) {
+	case 1: return "INFORMATIONAL";
+	case 2: return "SUCCESS";
+	case 3: return "PROTOCOL_ERROR";
+	case 4: return "TRANSIENT_FAILURE";
+	case 5: return "PERMANENT_FAILURE";
+	default: return "UNKNOWN";
+	}
+}
+
 #endif
