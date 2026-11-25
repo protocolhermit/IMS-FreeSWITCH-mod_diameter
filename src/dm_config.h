@@ -22,6 +22,7 @@ typedef struct dm_command {
 	char *name;
 	uint32_t code;
 	struct dict_object *dict_cmd_req;
+	char *answer_result;            /* result name for inbound requests; NULL = DIAMETER_SUCCESS */
 	dm_avp_tmpl_t *avps;
 	struct dm_command *next;
 } dm_command_t;
@@ -30,6 +31,7 @@ typedef struct dm_application {
 	char *name;
 	uint32_t id;
 	uint32_t vendor_id;             /* 0 = none */
+	int acct;                       /* 1 = carry Acct-Application-Id (Rf/base accounting) */
 	char *dest_realm;
 	struct dict_object *dict_app;
 	struct disp_hdl *disp_hdl;      /* set by server mode (Task 9), else NULL */
@@ -41,6 +43,7 @@ typedef struct dm_dict_cache {
 	struct dict_object *session_id;
 	struct dict_object *dest_realm;
 	struct dict_object *auth_app_id;
+	struct dict_object *acct_app_id;
 	struct dict_object *vendor_specific_app_id;
 	struct dict_object *vendor_id;
 } dm_dict_cache_t;

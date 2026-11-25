@@ -152,7 +152,7 @@ switch_status_t dm_codec_encode(dm_config_t *cfg, dm_application_t *app, dm_comm
 			goto fail;
 		}
 	} else {
-		if (add_u32_avp(m, cfg->cache.auth_app_id, app->id) != 0) goto fail;
+		if (add_u32_avp(m, app->acct ? cfg->cache.acct_app_id : cfg->cache.auth_app_id, app->id) != 0) goto fail;
 	}
 
 	if (encode_list(cmd->avps, m, channel, overrides, &added, err_detail) != SWITCH_STATUS_SUCCESS) {

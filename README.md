@@ -57,8 +57,10 @@ Load in `modules.conf.xml`: `<load module="mod_diameter"/>`.
         <avp name="Data-Reference" source="const" value="0" mandatory="true"/>
         <avp name="Auth-Session-State" source="const" value="1" mandatory="true"/>
       </command>
-      <!-- Commands with no <avp> children accept inbound requests (server mode) -->
-      <command code="309" name="PNR"/>
+      <!-- Commands with no <avp> children accept inbound requests (server mode).
+           Unconfigured inbound commands get 3001; answer-result (a dictionary result
+           name, default DIAMETER_SUCCESS) sets what a configured command returns. -->
+      <command code="309" name="PNR" answer-result="DIAMETER_SUCCESS"/>
     </application>
 
     <application id="4" name="Ro" dest-realm="ocs.example.com">

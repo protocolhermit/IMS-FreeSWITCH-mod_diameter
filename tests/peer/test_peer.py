@@ -1,6 +1,6 @@
 """Scripted HSS/OCS test peer for mod_diameter integration tests.
 
-Usage: test_peer.py [normal|silent|error|pnr|bigdata]
+Usage: test_peer.py [normal|silent|error|pnr|bigdata|ro_once|inbound]
 """
 import logging
 import signal
@@ -9,11 +9,13 @@ import threading
 import time
 
 from diameter.message.constants import (
-    APP_3GPP_SH, APP_DIAMETER_CREDIT_CONTROL_APPLICATION,
+    APP_3GPP_SH, APP_DIAMETER_BASE_ACCOUNTING, APP_DIAMETER_CREDIT_CONTROL_APPLICATION,
     E_RESULT_CODE_DIAMETER_SUCCESS, VENDOR_TGPP)
 from diameter.message.avp.grouped import (
     GrantedServiceUnit, MultipleServicesCreditControl, UserIdentity)
 from diameter.message.commands.push_notification import PushNotificationRequest
+from diameter.message.commands.profile_update import ProfileUpdateRequest
+from diameter.message.commands.subscribe_notifications import SubscribeNotificationsRequest
 from diameter.node import Node
 from diameter.node.application import SimpleThreadingApplication
 
@@ -43,8 +45,29 @@ def handle_sh(app, message):
     return answer
 
 
+RO_COUNT = 0
+
+
+def handle_rf(app, message):
+    # report the wire-level application-id AVPs (258 Auth-Application-Id, 259 Acct-Application-Id)
+    codes = sorted({a.code for a in message.avps if a.code in (258, 259)})
+    print(f"Rf ACR app-id avps {codes}", flush=True)
+    try:
+        answer = app.generate_answer(message, result_code=E_RESULT_CODE_DIAMETER_SUCCESS)
+        answer.accounting_record_type = message.accounting_record_type
+        answer.accounting_record_number = message.accounting_record_number
+        return answer
+    except Exception as exc:
+        print(f"Rf answer failed: {exc!r}", flush=True)
+        raise
+
+
 def handle_ro(app, message):
+    global RO_COUNT
+    RO_COUNT += 1
     print("Ro request received", flush=True)
+    if MODE == "ro_once" and RO_COUNT > 1:
+        return None                          # first CCR answered, later ones time out
     answer = app.generate_answer(message, result_code=E_RESULT_CODE_DIAMETER_SUCCESS)
     answer.cc_request_type = message.cc_request_type
     answer.cc_request_number = message.cc_request_number
@@ -67,6 +90,9 @@ sh_app = SimpleThreadingApplication(APP_3GPP_SH, is_auth_application=True,
 ro_app = SimpleThreadingApplication(APP_DIAMETER_CREDIT_CONTROL_APPLICATION,
                                     is_auth_application=True,
                                     request_handler=handle_ro)
+rf_app = SimpleThreadingApplication(APP_DIAMETER_BASE_ACCOUNTING, is_acct_application=True,
+                                    request_handler=handle_rf)
+node.add_application(rf_app, [fs_peer])
 node.add_application(sh_app, [fs_peer])
 node.add_application(ro_app, [fs_peer])
 node.start()
@@ -89,6 +115,26 @@ def send_pnr():
     except Exception as exc:
         print(f"PNR failed: {exc}", flush=True)
 
+
+def send_inbound():
+    time.sleep(6)
+    for name, cls in (("PUR", ProfileUpdateRequest), ("SNR", SubscribeNotificationsRequest)):
+        req = cls()
+        req.session_id = f"hss.mmtel.test;{int(time.time())};{name}"
+        req.origin_host = b"hss.mmtel.test"
+        req.origin_realm = b"mmtel.test"
+        req.destination_host = b"fs.mmtel.test"
+        req.destination_realm = b"mmtel.test"
+        req.user_identity = UserIdentity(public_identity="sip:alice@ims.test")
+        try:
+            ans = sh_app.send_request(req, timeout=10)
+            print(f"{name} answer result {ans.result_code}", flush=True)
+        except Exception as exc:
+            print(f"{name} failed: {exc}", flush=True)
+
+
+if MODE == "inbound":
+    threading.Thread(target=send_inbound, daemon=True).start()
 
 if MODE == "pnr":
     threading.Thread(target=send_pnr, daemon=True).start()

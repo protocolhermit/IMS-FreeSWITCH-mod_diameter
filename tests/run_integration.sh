@@ -97,6 +97,30 @@ scenario_pnr() {
 	stop_fs; stop_peer
 }
 
+scenario_stale_vars() {
+	start_peer ro_once; start_fs
+	call 9005 5
+	expect_log "DM_TEST ext=9005 first result=OK code=2001 cctime=60" "stale: first CCR granted"
+	expect_log "DM_TEST ext=9005 second result=TIMEOUT code= cctime=[[:space:]]*$" "stale: timed-out CCR does not keep previous code/grant"
+	stop_fs; stop_peer
+}
+
+scenario_rf_acct() {
+	start_peer normal; start_fs
+	call 9006
+	expect_log "DM_TEST ext=9006 result=OK code=2001" "Rf ACR answered"
+	expect_peer "Rf ACR app-id avps \\[259\\]" "Rf ACR carries Acct-Application-Id only"
+	stop_fs; stop_peer
+}
+
+scenario_inbound() {
+	start_peer inbound; start_fs
+	sleep 9
+	expect_peer "PUR answer result 5012" "configured answer-result returned for inbound PUR"
+	expect_peer "SNR answer result 3001" "unconfigured inbound command answered 3001"
+	stop_fs; stop_peer
+}
+
 scenario_api() {
 	start_peer normal; start_fs
 	# SEND_FAILED path is not tested here — hard to trigger deterministically
@@ -115,7 +139,7 @@ scenario_api() {
 	stop_fs; stop_peer
 }
 
-ALL="sh_ok sh_bigdata missing_avp faf ro_ok timeout error_code peer_down pnr api"
+ALL="sh_ok sh_bigdata missing_avp faf ro_ok timeout error_code peer_down pnr api stale_vars rf_acct inbound"
 for s in ${*:-$ALL}; do "scenario_$s"; done
 echo "== $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

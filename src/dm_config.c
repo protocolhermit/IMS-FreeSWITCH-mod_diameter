@@ -183,6 +183,7 @@ static int resolve_cache(dm_dict_cache_t *c)
 	if (fd_dict_search(fd_g_config->cnf_dict, DICT_AVP, AVP_BY_NAME, "Session-Id", &c->session_id, ENOENT) ||
 		fd_dict_search(fd_g_config->cnf_dict, DICT_AVP, AVP_BY_NAME, "Destination-Realm", &c->dest_realm, ENOENT) ||
 		fd_dict_search(fd_g_config->cnf_dict, DICT_AVP, AVP_BY_NAME, "Auth-Application-Id", &c->auth_app_id, ENOENT) ||
+		fd_dict_search(fd_g_config->cnf_dict, DICT_AVP, AVP_BY_NAME, "Acct-Application-Id", &c->acct_app_id, ENOENT) ||
 		fd_dict_search(fd_g_config->cnf_dict, DICT_AVP, AVP_BY_NAME, "Vendor-Specific-Application-Id", &c->vendor_specific_app_id, ENOENT) ||
 		fd_dict_search(fd_g_config->cnf_dict, DICT_AVP, AVP_BY_NAME, "Vendor-Id", &c->vendor_id, ENOENT)) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "diameter: base dictionary incomplete?!\n");
@@ -241,6 +242,11 @@ dm_config_t *dm_config_load(void)
 			app->id = (uint32_t)strtoul(id, NULL, 10);
 			app->vendor_id = vendor ? (uint32_t)strtoul(vendor, NULL, 10) : 0;
 			app->dest_realm = strdup(realm);
+			{
+				/* Base accounting (Rf, app 3) uses Acct-Application-Id; default on for id 3 */
+				const char *acct = switch_xml_attr(ax, "acct");
+				app->acct = acct ? switch_true(acct) : (app->id == 3);
+			}
 
 			vendor_obj = ensure_vendor(app->vendor_id);
 			if (fd_dict_search(fd_g_config->cnf_dict, DICT_APPLICATION, APPLICATION_BY_ID,
@@ -256,7 +262,7 @@ dm_config_t *dm_config_load(void)
 			 * On `diameter reload` (core already running) this harmlessly
 			 * re-advertises an already-supported app — freeDiameter ignores
 			 * the duplicate advertisement. */
-			fd_disp_app_support(app->dict_app, vendor_obj, 1, 0);
+			fd_disp_app_support(app->dict_app, vendor_obj, !app->acct, app->acct);
 
 			for (cx = switch_xml_child(ax, "command"); cx; cx = cx->next) {
 				const char *ccode = switch_xml_attr_soft(cx, "code");
@@ -275,6 +281,10 @@ dm_config_t *dm_config_load(void)
 				app->commands = cmd;
 				cmd->name = strdup(cname);
 				cmd->code = (uint32_t)strtoul(ccode, NULL, 10);
+				{
+					const char *ar = switch_xml_attr(cx, "answer-result");
+					if (!zstr(ar)) cmd->answer_result = strdup(ar);
+				}
 				if (bootstrap_command(app, cmd) != 0) {
 					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
 									  "diameter: cannot bootstrap command %u\n", cmd->code);
@@ -313,6 +323,7 @@ void dm_config_free(dm_config_t *c)
 			dm_command_t *mnext = m->next;
 			free_avp_list(m->avps);
 			switch_safe_free(m->name);
+			switch_safe_free(m->answer_result);
 			free(m);
 			m = mnext;
 		}

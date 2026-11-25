@@ -102,6 +102,20 @@ SWITCH_STANDARD_APP(diameter_request_function)
 
 	if (faf) return;                                   /* results only via diameter::answer event */
 
+	/* drop the previous answer's results so a timeout / error answer can't be
+	 * mistaken for the earlier grant (charging reads these) */
+	{
+		switch_event_t *vars = NULL;
+		switch_event_header_t *vh;
+		switch_channel_set_variable(channel, "diameter_result_code", NULL);
+		if (switch_channel_get_variables(channel, &vars) == SWITCH_STATUS_SUCCESS) {
+			for (vh = vars->headers; vh; vh = vh->next) {
+				if (!strncmp(vh->name, "diameter_avp_", 13)) switch_channel_set_variable(channel, vh->name, NULL);
+			}
+			switch_event_destroy(&vars);
+		}
+	}
+
 	dm_tx_wait(tx, timeout);
 	switch_channel_set_variable(channel, "diameter_result", dm_tx_result(tx));
 	if (dm_tx_decoded(tx)) {
@@ -125,12 +139,27 @@ static int dm_server_cb(struct msg **msg, struct avp *avp, struct session *sess,
 {
 	switch_event_t *ev = NULL;
 	struct msg_hdr *hdr = NULL;
+	/* opaque is the app: no cfg lock needed (reload holds the wrlock across
+	 * fd_disp_unregister, which would deadlock against a lock taken here), and the
+	 * app is only freed after its handler is unregistered. */
+	dm_application_t *app = opaque;
+	dm_command_t *cmd = NULL, *c;
+	const char *result = "DIAMETER_SUCCESS";
 
-	(void)avp; (void)sess; (void)opaque;
+	(void)avp; (void)sess;
 	if (fd_msg_hdr(*msg, &hdr) != 0 || !hdr) {
 		*act = DISP_ACT_CONT;
 		return 0;
 	}
+	for (c = app ? app->commands : NULL; c; c = c->next) {
+		if (c->code == hdr->msg_code) { cmd = c; break; }
+	}
+	/* only configured commands are accepted; others get 3001 and no event */
+	if (!cmd) {
+		result = "DIAMETER_COMMAND_UNSUPPORTED";
+		goto answer;
+	}
+	if (cmd->answer_result) result = cmd->answer_result;
 	if (switch_event_create_subclass(&ev, SWITCH_EVENT_CUSTOM, "diameter::request") == SWITCH_STATUS_SUCCESS) {
 		char buf[32];
 		snprintf(buf, sizeof(buf), "%u", hdr->msg_code);
@@ -144,13 +173,18 @@ static int dm_server_cb(struct msg **msg, struct avp *avp, struct session *sess,
 					  "diameter: inbound request app %u cmd %u -> fired diameter::request\n",
 					  hdr->msg_appl, hdr->msg_code);
 
+answer:
 	if (fd_msg_new_answer_from_req(fd_g_config->cnf_dict, msg, 0) != 0) {
 		fd_msg_free(*msg);
 		*msg = NULL;
 		*act = DISP_ACT_CONT;
 		return 0;
 	}
-	fd_msg_rescode_set(*msg, "DIAMETER_SUCCESS", NULL, NULL, 1);
+	if (fd_msg_rescode_set(*msg, (char *)result, NULL, NULL, 1) != 0) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "diameter: unknown answer-result '%s', using DIAMETER_UNABLE_TO_COMPLY\n", result);
+		fd_msg_rescode_set(*msg, "DIAMETER_UNABLE_TO_COMPLY", NULL, NULL, 1);
+	}
 	*act = DISP_ACT_SEND;
 	return 0;
 }
@@ -162,7 +196,7 @@ static void dm_server_register(dm_config_t *cfg)
 		struct disp_when when;
 		memset(&when, 0, sizeof(when));
 		when.app = a->dict_app;
-		if (fd_disp_register(dm_server_cb, DISP_HOW_APPID, &when, NULL, &a->disp_hdl) != 0) {
+		if (fd_disp_register(dm_server_cb, DISP_HOW_APPID, &when, a, &a->disp_hdl) != 0) {
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
 							  "diameter: cannot register dispatch for app %s\n", a->name);
 		}

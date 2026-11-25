@@ -54,6 +54,13 @@
             <avp name="Auth-Session-State" source="const" value="1" mandatory="true"/>
           </command>
           <command code="309" name="PNR"/>
+          <command code="307" name="PUR" answer-result="DIAMETER_UNABLE_TO_COMPLY"/>
+        </application>
+        <application id="3" name="Rf" dest-realm="mmtel.test">
+          <command code="271" name="ACR">
+            <avp name="Accounting-Record-Type" source="const" value="1" mandatory="true"/>
+            <avp name="Accounting-Record-Number" source="const" value="0" mandatory="true"/>
+          </command>
         </application>
         <application id="4" name="Ro" dest-realm="mmtel.test">
           <command code="272" name="CCR">
@@ -99,6 +106,25 @@
           <action application="answer"/>
           <action application="diameter_request" data="app=Sh command=UDR"/>
           <action application="log" data="NOTICE DM_TEST ext=9003 result=${diameter_result} detail=${diameter_error_detail}"/>
+        </condition>
+      </extension>
+      <extension name="ro_stale">
+        <condition field="destination_number" expression="^9005$">
+          <action application="answer"/>
+          <action application="set" data="cc_request_type=1"/>
+          <action application="set" data="cc_request_number=0"/>
+          <action application="set" data="cc_requested_time=30"/>
+          <action application="diameter_request" data="app=Ro command=CCR timeout=1000"/>
+          <action application="log" data="NOTICE DM_TEST ext=9005 first result=${diameter_result} code=${diameter_result_code} cctime=${diameter_avp_Multiple-Services-Credit-Control_Granted-Service-Unit_CC-Time}"/>
+          <action application="diameter_request" data="app=Ro command=CCR timeout=1000"/>
+          <action application="log" data="NOTICE DM_TEST ext=9005 second result=${diameter_result} code=${diameter_result_code} cctime=${diameter_avp_Multiple-Services-Credit-Control_Granted-Service-Unit_CC-Time}"/>
+        </condition>
+      </extension>
+      <extension name="rf_acr">
+        <condition field="destination_number" expression="^9006$">
+          <action application="answer"/>
+          <action application="diameter_request" data="app=Rf command=ACR"/>
+          <action application="log" data="NOTICE DM_TEST ext=9006 result=${diameter_result} code=${diameter_result_code}"/>
         </condition>
       </extension>
       <extension name="sh_faf">
