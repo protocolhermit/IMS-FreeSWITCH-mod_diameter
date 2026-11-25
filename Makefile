@@ -21,4 +21,7 @@ install: mod_diameter.la
 clean:
 	$(LIBTOOL) --mode=clean rm -f mod_diameter.la $(OBJS)
 
-.PHONY: install clean
+test:
+	$(CC) -Wall -Wextra -o tests/test_num tests/test_num.c && tests/test_num
+
+.PHONY: install clean test

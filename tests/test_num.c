@@ -1,0 +1,37 @@
+/* Unit test for src/dm_num.h. Build+run: make test */
+#include <stdio.h>
+#include <string.h>
+#include "../src/dm_num.h"
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+
+static int i32(const char *s) { int64_t v; return dm_parse_i64(s, &v, INT32_MIN, INT32_MAX); }
+static int u32(const char *s) { uint64_t v; return dm_parse_u64(s, &v, UINT32_MAX); }
+static int u64(const char *s) { uint64_t v; return dm_parse_u64(s, &v, UINT64_MAX); }
+
+int main(void)
+{
+	int64_t sv; uint64_t uv;
+
+	/* int32 */
+	CHECK(i32("0") == 0 && i32("-1") == 0 && i32("2147483647") == 0 && i32("-2147483648") == 0);
+	CHECK(i32("2147483648") != 0);          /* used to wrap to INT32_MIN */
+	CHECK(i32("-2147483649") != 0);
+	CHECK(i32("") != 0 && i32("abc") != 0 && i32("12x") != 0 && i32("1.5") != 0);
+	/* uint32 */
+	CHECK(u32("0") == 0 && u32("4294967295") == 0);
+	CHECK(u32("4294967296") != 0);          /* used to encode as 0 */
+	CHECK(u32("-1") != 0 && u32(" -1") != 0);   /* used to wrap to 0xFFFFFFFF */
+	CHECK(u32("") != 0 && u32("7z") != 0);
+	/* uint64 */
+	CHECK(u64("18446744073709551615") == 0);
+	CHECK(u64("18446744073709551616") != 0);
+	CHECK(u64("-1") != 0);
+	/* values come through intact */
+	CHECK(dm_parse_u64("4294967295", &uv, UINT32_MAX) == 0 && uv == 4294967295ULL);
+	CHECK(dm_parse_i64("-42", &sv, INT32_MIN, INT32_MAX) == 0 && sv == -42);
+
+	puts(fails ? "FAILED" : "test_num: all passed");
+	return fails != 0;
+}

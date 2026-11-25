@@ -1,4 +1,5 @@
 #include "dm_codec.h"
+#include "dm_num.h"
 #include <inttypes.h>
 #include <errno.h>
 
@@ -89,19 +90,23 @@ static switch_status_t encode_list(dm_avp_tmpl_t *list, msg_or_avp *parent,
 			memset(&val, 0, sizeof(val));
 			{
 				char *end = NULL;
+				int64_t sv = 0;
+				uint64_t uv = 0;
+				int bad = 0;
 				errno = 0;
+				/* numeric types: reject empty/junk/out-of-range/negative-unsigned instead of
+				 * silently sending a wrapped value (see dm_num.h) */
 				switch (t->basetype) {
 				case AVP_TYPE_OCTETSTRING: val.os.data = (uint8_t *)v; val.os.len = strlen(v); break;
-				case AVP_TYPE_INTEGER32:   val.i32 = (int32_t)strtol(v, &end, 10); break;
-				case AVP_TYPE_INTEGER64:   val.i64 = (int64_t)strtoll(v, &end, 10); break;
-				case AVP_TYPE_UNSIGNED32:  val.u32 = (uint32_t)strtoul(v, &end, 10); break;
-				case AVP_TYPE_UNSIGNED64:  val.u64 = (uint64_t)strtoull(v, &end, 10); break;
+				case AVP_TYPE_INTEGER32:   bad = dm_parse_i64(v, &sv, INT32_MIN, INT32_MAX); val.i32 = (int32_t)sv; break;
+				case AVP_TYPE_INTEGER64:   bad = dm_parse_i64(v, &sv, INT64_MIN, INT64_MAX); val.i64 = sv; break;
+				case AVP_TYPE_UNSIGNED32:  bad = dm_parse_u64(v, &uv, UINT32_MAX); val.u32 = (uint32_t)uv; break;
+				case AVP_TYPE_UNSIGNED64:  bad = dm_parse_u64(v, &uv, UINT64_MAX); val.u64 = uv; break;
 				case AVP_TYPE_FLOAT32:     val.f32 = strtof(v, &end); break;
 				case AVP_TYPE_FLOAT64:     val.f64 = strtod(v, &end); break;
 				default: continue;
 				}
-				/* numeric types: reject empty/trailing junk/overflow instead of silently sending 0 */
-				if (end && (end == v || *end != '\0' || errno == ERANGE)) {
+				if (bad || (end && (end == v || *end != '\0' || errno == ERANGE))) {
 					*err = strdup(t->name);
 					return SWITCH_STATUS_FALSE;
 				}

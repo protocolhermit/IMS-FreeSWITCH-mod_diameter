@@ -129,6 +129,24 @@
           <action application="log" data="NOTICE DM_TEST ext=9007 result=${diameter_result} detail=${diameter_error_detail}"/>
         </condition>
       </extension>
+      <extension name="ro_overflow">
+        <condition field="destination_number" expression="^9008$">
+          <action application="answer"/>
+          <action application="set" data="cc_request_type=1"/>
+          <action application="set" data="cc_request_number=4294967296"/>
+          <action application="diameter_request" data="app=Ro command=CCR"/>
+          <action application="log" data="NOTICE DM_TEST ext=9008 result=${diameter_result} detail=${diameter_error_detail}"/>
+        </condition>
+      </extension>
+      <extension name="ro_negative">
+        <condition field="destination_number" expression="^9009$">
+          <action application="answer"/>
+          <action application="set" data="cc_request_type=1"/>
+          <action application="set" data="cc_request_number=-1"/>
+          <action application="diameter_request" data="app=Ro command=CCR"/>
+          <action application="log" data="NOTICE DM_TEST ext=9009 result=${diameter_result} detail=${diameter_error_detail}"/>
+        </condition>
+      </extension>
       <extension name="rf_acr">
         <condition field="destination_number" expression="^9006$">
           <action application="answer"/>

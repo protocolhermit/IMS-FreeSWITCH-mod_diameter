@@ -125,6 +125,10 @@ scenario_input_validation() {
 	start_peer normal; start_fs
 	call 9007
 	expect_log "DM_TEST ext=9007 result=LOCAL_MISSING_AVP detail=CC-Request-Type" "non-numeric integer AVP rejected locally"
+	call 9008
+	expect_log "DM_TEST ext=9008 result=LOCAL_MISSING_AVP detail=CC-Request-Number" "Unsigned32 overflow (2^32) rejected, not wrapped to 0"
+	call 9009
+	expect_log "DM_TEST ext=9009 result=LOCAL_MISSING_AVP detail=CC-Request-Number" "negative Unsigned32 rejected, not wrapped"
 	# blank API arg used to deref argv[0]==NULL
 	if $FS_CLI -x "diameter  " 2>&1 | grep -q "usage"; then PASS=$((PASS+1)); echo "PASS: blank API arg -> usage";
 	else FAIL=$((FAIL+1)); echo "FAIL: blank API arg"; fi

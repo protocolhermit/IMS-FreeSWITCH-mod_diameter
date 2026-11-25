@@ -215,6 +215,10 @@ SWITCH_STANDARD_API(diameter_api_function)
 	mydata = strdup(cmd);
 	argc = switch_separate_string(mydata, ' ', argv, (sizeof(argv) / sizeof(argv[0])));
 
+	if (argc < 1 || !argv[0]) {      /* whitespace-only input */
+		stream->write_function(stream, "-ERR usage: diameter status|reload|request ...\n");
+		goto done;
+	}
 	if (!strcasecmp(argv[0], "status")) {
 		dm_application_t *a;
 		switch_thread_rwlock_rdlock(globals.cfg_rwlock);
