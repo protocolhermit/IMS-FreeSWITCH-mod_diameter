@@ -340,8 +340,11 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_diameter_load)
 	 * that resolve their fd_* symbols against the process-wide global scope, so
 	 * without this they fail to dlopen with EINVAL. Re-dlopen with RTLD_GLOBAL to
 	 * promote the already-loaded libs into that scope before touching fd_core. */
-	dlopen("libfdproto.so.6", RTLD_NOW | RTLD_GLOBAL);
-	dlopen("libfdcore.so.6", RTLD_NOW | RTLD_GLOBAL);
+	if (!dlopen("libfdproto.so.6", RTLD_NOW | RTLD_GLOBAL) ||
+		!dlopen("libfdcore.so.6", RTLD_NOW | RTLD_GLOBAL)) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "diameter: cannot promote libfd* to global scope (%s); dictionary extensions may fail to load\n", dlerror());
+	}
 
 	if (fd_core_initialize() != 0) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "diameter: fd_core_initialize failed\n");

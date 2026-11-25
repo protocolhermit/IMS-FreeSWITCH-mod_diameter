@@ -67,7 +67,9 @@ static void tx_finish(dm_transaction_t *tx, const char *result, struct msg *answ
 	pthread_mutex_lock(&tx->mu);
 	if (tx->done) {                   /* waiter's safety timeout beat us; drop everything */
 		pthread_mutex_unlock(&tx->mu);
-		if (ev) switch_event_destroy(&ev);
+		/* the caller gave up, but the answer is real (e.g. a late CCA-T): still
+		 * let event listeners see it */
+		if (ev) switch_event_fire(&ev);
 		dm_tx_unref(tx);
 		return;
 	}

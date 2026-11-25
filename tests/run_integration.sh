@@ -121,6 +121,16 @@ scenario_inbound() {
 	stop_fs; stop_peer
 }
 
+scenario_input_validation() {
+	start_peer normal; start_fs
+	call 9007
+	expect_log "DM_TEST ext=9007 result=LOCAL_MISSING_AVP detail=CC-Request-Type" "non-numeric integer AVP rejected locally"
+	# blank API arg used to deref argv[0]==NULL
+	if $FS_CLI -x "diameter  " 2>&1 | grep -q "usage"; then PASS=$((PASS+1)); echo "PASS: blank API arg -> usage";
+	else FAIL=$((FAIL+1)); echo "FAIL: blank API arg"; fi
+	stop_fs; stop_peer
+}
+
 scenario_api() {
 	start_peer normal; start_fs
 	# SEND_FAILED path is not tested here — hard to trigger deterministically
@@ -139,7 +149,7 @@ scenario_api() {
 	stop_fs; stop_peer
 }
 
-ALL="sh_ok sh_bigdata missing_avp faf ro_ok timeout error_code peer_down pnr api stale_vars rf_acct inbound"
+ALL="sh_ok sh_bigdata missing_avp faf ro_ok timeout error_code peer_down pnr api stale_vars rf_acct inbound input_validation"
 for s in ${*:-$ALL}; do "scenario_$s"; done
 echo "== $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

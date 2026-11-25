@@ -1,5 +1,6 @@
 #include "dm_codec.h"
 #include <inttypes.h>
+#include <errno.h>
 
 static int set_os_value(struct avp *avp, const char *s)
 {
@@ -86,15 +87,24 @@ static switch_status_t encode_list(dm_avp_tmpl_t *list, msg_or_avp *parent,
 				continue;
 			}
 			memset(&val, 0, sizeof(val));
-			switch (t->basetype) {
-			case AVP_TYPE_OCTETSTRING: val.os.data = (uint8_t *)v; val.os.len = strlen(v); break;
-			case AVP_TYPE_INTEGER32:   val.i32 = (int32_t)strtol(v, NULL, 10); break;
-			case AVP_TYPE_INTEGER64:   val.i64 = (int64_t)strtoll(v, NULL, 10); break;
-			case AVP_TYPE_UNSIGNED32:  val.u32 = (uint32_t)strtoul(v, NULL, 10); break;
-			case AVP_TYPE_UNSIGNED64:  val.u64 = (uint64_t)strtoull(v, NULL, 10); break;
-			case AVP_TYPE_FLOAT32:     val.f32 = strtof(v, NULL); break;
-			case AVP_TYPE_FLOAT64:     val.f64 = strtod(v, NULL); break;
-			default: continue;
+			{
+				char *end = NULL;
+				errno = 0;
+				switch (t->basetype) {
+				case AVP_TYPE_OCTETSTRING: val.os.data = (uint8_t *)v; val.os.len = strlen(v); break;
+				case AVP_TYPE_INTEGER32:   val.i32 = (int32_t)strtol(v, &end, 10); break;
+				case AVP_TYPE_INTEGER64:   val.i64 = (int64_t)strtoll(v, &end, 10); break;
+				case AVP_TYPE_UNSIGNED32:  val.u32 = (uint32_t)strtoul(v, &end, 10); break;
+				case AVP_TYPE_UNSIGNED64:  val.u64 = (uint64_t)strtoull(v, &end, 10); break;
+				case AVP_TYPE_FLOAT32:     val.f32 = strtof(v, &end); break;
+				case AVP_TYPE_FLOAT64:     val.f64 = strtod(v, &end); break;
+				default: continue;
+				}
+				/* numeric types: reject empty/trailing junk/overflow instead of silently sending 0 */
+				if (end && (end == v || *end != '\0' || errno == ERANGE)) {
+					*err = strdup(t->name);
+					return SWITCH_STATUS_FALSE;
+				}
 			}
 			if (fd_msg_avp_new(t->dict_avp, 0, &avp) != 0) goto fderr;
 			if (fd_msg_avp_setvalue(avp, &val) != 0 ||
@@ -216,10 +226,18 @@ static void walk_avps(msg_or_avp *parent, const char *prefix, switch_event_t *ev
 					 * Values > 1 KB heap-allocate (Sh User-Data XML runs to several KB);
 					 * 64 KB cap. */
 					size_t n = ah->avp_value->os.len;
-					if (n > 65535) n = 65535;
+					if (n > 65535) {
+							switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+											  "diameter: AVP %s truncated from %zu to 65535 bytes\n", flat, n);
+							n = 65535;
+						}
 					if (n > sizeof(vbuf) - 1) {
 						vptr = malloc(n + 1);
-						if (!vptr) { vptr = vbuf; n = sizeof(vbuf) - 1; }
+						if (!vptr) {
+								switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+												  "diameter: AVP %s truncated to %zu bytes (out of memory)\n", flat, sizeof(vbuf) - 1);
+								vptr = vbuf; n = sizeof(vbuf) - 1;
+							}
 					}
 					memcpy(vptr, ah->avp_value->os.data, n);
 					vptr[n] = '\0';
