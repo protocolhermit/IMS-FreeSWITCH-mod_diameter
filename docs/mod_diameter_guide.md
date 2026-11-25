@@ -126,9 +126,9 @@ Four small C source files, one concern each:
 
 | File | Responsibility |
 |---|---|
-| `src/mod_diameter.c` | Module lifecycle, freeDiameter start/stop, `diameter_request` app, `diameter` API, server-mode dispatch callback, event subclasses |
+| `src/mod_diameter.c` | Module lifecycle, freeDiameter start/stop, `diameter_request` app, `diameter` API, server-mode dispatch callback (one persistent handler per application id, optional script-chosen answers), event subclasses |
 | `src/dm_config.c/.h` | Parses `diameter.conf.xml` into an in-memory template tree; resolves every AVP name against the freeDiameter dictionary **at load time** (typos fail the module load, not a live call); creates missing dictionary entries |
-| `src/dm_codec.c/.h` | Encoder: template + channel variables → freeDiameter message (recursive for grouped AVPs). Decoder: answer message → flat name/value list |
+| `src/dm_codec.c/.h` | Encoder: template + channel variables → freeDiameter message (recursive for grouped AVPs, `repeat="true"` expansion, strict range-checked numbers via `dm_num.h`). Decoder: answer message → flat name/value list (plus `-hex` for binary OctetStrings) |
 | `src/dm_transaction.c/.h` | Per-request context (heap-allocated, reference-counted, mutex + condvar); dispatch via `fd_msg_send_timeout`; answer/expiry callbacks; fire-and-forget path |
 
 freeDiameter itself owns **all** networking: peer connections, the CER/CEA capability
@@ -365,7 +365,14 @@ example, then every element in detail:
 | Param | Meaning | Default |
 |---|---|---|
 | `freediameter-config` | Absolute path to the freeDiameter config file (section 4) | **required** |
-| `default-timeout-ms`  | How long a request waits for its answer when the dialplan doesn't say `timeout=` | `5000` |
+| `default-timeout-ms`  | How long a request waits for its answer when the dialplan doesn't say `timeout=`. Must be a positive integer, else the load fails | `5000` |
+| `sanitize-crlf` | Replace CR and LF in AVP values copied into `diameter_avp_*` channel variables with spaces, so a peer-supplied value can't split a SIP header if your dialplan copies it into one. (`User-Data` XML stays valid; whitespace between tags is insignificant.) Event headers are **not** sanitized | `true` |
+| `log-avp-values` | `true` ⇒ the DEBUG log prints every decoded AVP value. Off by default because values can be subscriber data (MSISDN, `User-Data`); the log then shows names only | `false` |
+
+Numeric attributes everywhere in the config (`id`, `vendor-id`, `code`, `answer-timeout-ms`, …)
+are parsed strictly: junk, negatives or values above 2³²−1 fail the load instead of silently
+becoming `0`. Duplicate application names/ids and duplicate command names/codes within an
+application are rejected too.
 
 ### 5.2 `<dictionary>` — defining missing AVPs
 
@@ -379,6 +386,7 @@ dictionaries, declare the missing ones here:
 | `code` | The AVP code from the 3GPP spec (e.g. User-Identity = 700 per TS 29.329) |
 | `vendor-id` | `10415` for all 3GPP AVPs; omit for IETF base AVPs |
 | `base-type` | One of `octetstring` `integer32` `integer64` `unsigned32` `unsigned64` `float32` `float64` `grouped` |
+| `m-bit` | Optional M-bit (Mandatory) rule: `must` (default — M set when sending, M required when receiving), `may` (sent clear, not checked on receive — use for AVPs peers send either way), `must-not` (sent clear, M forbidden on receive). A received AVP that breaks the rule fails dictionary validation and the whole message is discarded |
 
 Semantics: the module searches the dictionary **by name first**. If the AVP already exists
 (because an `.fdx` defines it), your `<define>` is silently skipped — **the dictionary always
@@ -408,6 +416,8 @@ dictionary defines it).
 |---|---|
 | `code` | The Diameter Command-Code (UDR = 306, CCR = 272, ACR = 271, PNR = 309...) |
 | `name` | Your handle — what `command=` refers to in the dialplan |
+| `answer-result` | *Inbound only.* The Result-Code name sent back to a received request of this command (default `DIAMETER_SUCCESS`; e.g. `DIAMETER_UNABLE_TO_COMPLY`) |
+| `answer-timeout-ms` | *Inbound only.* `1`–`10000`: hold the answer this long so a script can choose it (see §11). Absent/`0` ⇒ answer immediately with `answer-result` |
 
 A command with `<avp>` children is a **request template** (something you send). A command with
 no children (like `PNR` above) exists so the dictionary knows the command — required for
@@ -420,10 +430,32 @@ no children (like `PNR` above) exists so the dictionary knows the command — re
 | `name` | AVP name, resolved against the dictionary at module load. Unknown name ⇒ module load fails naming it |
 | `source` | `var` — the value comes from a channel variable at call time. `const` — the value is the literal string in `value`. Omit for grouped AVPs (their value is their children) |
 | `value` | The channel-variable *name* (for `var`) or the literal (for `const`) |
+| `repeat` | `true` ⇒ emit one AVP per variable `value`, `value_2`, `value_3`, … (see below). Needs `source="var"` or child `<avp>`s; rejected on `const` leaves |
 | `mandatory` | `true` ⇒ if the variable is unset at call time, the whole request fails locally with `LOCAL_MISSING_AVP` and **nothing is sent**. Default: unset variables silently omit the AVP (the normal 3GPP pattern — most AVPs are optional) |
 
 Nesting `<avp>` elements produces **grouped AVPs**, to any depth. A grouped AVP whose children
 all end up omitted is itself omitted (unless marked mandatory, which then fails the request).
+
+**Repeated AVPs.** Many 3GPP AVPs may occur several times (`Subscription-Id` for MSISDN + SIP URI,
+several `Data-Reference`s in a Sh UDR). Mark the template `repeat="true"` and set numbered
+variables — the same `_2`, `_3` suffixing the decoder uses for repeated answer AVPs:
+
+```xml
+<avp name="Subscription-Id" repeat="true">
+  <avp name="Subscription-Id-Type" source="var" value="sub_type"/>
+  <avp name="Subscription-Id-Data" source="var" value="sub_id"/>
+</avp>
+```
+
+```xml
+<action application="set" data="sub_type=0"/>   <action application="set" data="sub_id=14155550100"/>
+<action application="set" data="sub_type_2=2"/> <action application="set" data="sub_id_2=sip:alice@ims.example.com"/>
+```
+
+This sends two `Subscription-Id` groups. Rules: iteration *n* looks up every `var` child with the
+`_n` suffix (`const` children are unchanged); it **stops at the first iteration where no variable
+supplied a value** (so `sub_id_4` after a gap at 3 is ignored); the cap is 64; `mandatory` is only
+enforced for the first occurrence. Also works as an `avp:` override on the `diameter request` API.
 
 **There is no `type` attribute.** The encoder asks the dictionary what type each AVP is and
 converts your string value accordingly (`"0"` becomes a 32-bit integer for an Integer32 AVP,
@@ -487,6 +519,12 @@ answer recursively and flattens it into channel variables:
 | Grouped child, e.g. `Experimental-Result` → `Experimental-Result-Code` | `diameter_avp_Experimental-Result_Experimental-Result-Code` |
 | Second occurrence of a repeated AVP | `..._2` suffix on the group, children under `..._2_...` |
 | AVP the dictionary doesn't know | `diameter_avp_Unknown-<vendor>-<code>` = `<undecoded>` |
+| OctetString containing NUL/control bytes (e.g. binary addresses) | `diameter_avp_<Name>` holds the text up to the first NUL **and** `diameter_avp_<Name>-hex` holds *all* bytes as lowercase hex |
+
+Decoder limits: OctetStrings are cut at 64 KB (a WARNING is logged); Grouped AVPs nested deeper
+than 16 levels are not expanded (WARNING) — a peer can't make the decoder recurse unboundedly;
+floats print with full precision. With `sanitize-crlf` on (default) CR/LF are replaced by spaces
+in the *channel variables* (not in the event headers).
 
 ---
 
@@ -518,6 +556,23 @@ After a (non-fire-and-forget) `diameter_request` returns, the channel has:
 | `LOCAL_MISSING_AVP` | A `mandatory="true"` variable was unset; **nothing was sent** | `diameter_error_detail` = the offending AVP name |
 | `LOCAL_ENCODE_ERROR` | freeDiameter failed while building the request (not a template problem); nothing was sent | `diameter_error_detail` = `freediameter-internal` |
 | `LOCAL_BAD_REQUEST` | Missing/unknown `app=`/`command=` in `diameter_request` | `diameter_error_detail` = reason |
+
+Every non-fire-and-forget call also sets **`diameter_result_class`**, so the dialplan can branch on
+grant vs deny without parsing codes:
+
+| `diameter_result_class` | When |
+|---|---|
+| `SUCCESS` | Result-Code 2xxx |
+| `PROTOCOL_ERROR` / `TRANSIENT_FAILURE` / `PERMANENT_FAILURE` | 3xxx / 4xxx (e.g. 4012 credit limit) / 5xxx |
+| `INFORMATIONAL` | 1xxx |
+| `UNKNOWN` | Answer arrived with no usable Result-Code |
+| `NO_ANSWER` | `TIMEOUT` or `SEND_FAILED` |
+| `LOCAL_ERROR` | `LOCAL_*` results — nothing was sent |
+
+All `diameter_result*`, `diameter_error_detail` and `diameter_avp_*` variables are **cleared at
+the start of each call** (before anything can fail), so a local error, timeout or error answer can
+never be mistaken for the previous request's grant. A fire-and-forget call does not clear or set
+results; if its dispatch fails outright it sets `diameter_result=SEND_FAILED`.
 
 Two deliberate design points beginners trip over:
 
@@ -762,13 +817,17 @@ An AS doesn't only ask questions; the network calls back:
   profile changes to you.
 - **Ro RAR** (Re-Auth-Request): the OCS demands an immediate CCR-U ("balance changed, re-check").
 
-For **every** application in your config, the module registers an inbound dispatch handler.
-Any request that arrives is:
+For **every** application in your config, the module registers one inbound dispatch handler
+(kept for the life of the process — `diameter reload` never unregisters it, so there is no window
+where inbound requests are dropped). Any request that arrives is matched against the configured
+commands; if the command isn't configured it is answered `3001 COMMAND_UNSUPPORTED` and no event
+fires. Otherwise it is:
 
 1. decoded generically (same flattening as answers),
 2. published as a **`diameter::request`** ESL event carrying `DM-Command-Code`,
    `DM-Application-Id`, and every `AVP-*` header,
-3. **auto-answered immediately** with `Result-Code=2001` and a mirrored `Session-Id`.
+3. **answered** with a mirrored `Session-Id` and the command's `answer-result`
+   (default `DIAMETER_SUCCESS`) — immediately, or after your script decides (below).
 
 The module keeps no inbound state — your event consumer holds the reaction logic:
 
@@ -785,6 +844,36 @@ for e in (function() return con:pop(1) end) do
 end
 ```
 
+### Choosing the answer from a script
+
+Auto-answering `2001` is wrong for some requests — a Ro RAR/ASR for an unknown session should get
+`5002 UNKNOWN_SESSION_ID`, and an HSS shouldn't be told a profile update succeeded if you failed
+to apply it. Give the command a hold window:
+
+```xml
+<command code="258" name="RAR" answer-result="DIAMETER_UNABLE_TO_COMPLY" answer-timeout-ms="2000"/>
+```
+
+The event now carries **`DM-Request-Id`**, and the answer waits up to `answer-timeout-ms` for:
+
+```
+diameter answer id=<DM-Request-Id> result=<DIAMETER_RESULT_NAME>
+```
+
+```lua
+-- under mod_event_socket / ESL
+if e:getHeader("DM-Command-Code") == "258" then
+    local sid = e:getHeader("AVP-Session-Id")
+    local result = known_session(sid) and "DIAMETER_SUCCESS" or "DIAMETER_UNKNOWN_SESSION_ID"
+    api:executeString("diameter answer id=" .. e:getHeader("DM-Request-Id") .. " result=" .. result)
+end
+```
+
+If nobody answers in time, the command's `answer-result` is sent — so set it to the *safe*
+default. `diameter answer` returns `-ERR no pending request N` when the window already closed.
+Only the Result-Code is script-controlled (no extra answer AVPs). The wait occupies one
+freeDiameter dispatch thread, hence the 10-second cap; keep it short.
+
 The only config requirement: the inbound command must exist under its application (that's the
 child-less `<command code="309" name="PNR"/>` from §5) so the dictionary can build the answer.
 
@@ -798,6 +887,7 @@ Available from `fs_cli` and ESL `api`/`bgapi`:
 diameter status
 diameter reload
 diameter request app=<A> command=<C> [uuid=<channel-uuid>] [timeout=<ms>] [avp:<var>=<value> ...]
+diameter answer id=<DM-Request-Id> result=<DIAMETER_RESULT_NAME>
 ```
 
 **`status`** — is the stack up, and what's configured:
@@ -810,8 +900,10 @@ application Ro (id 4, dest-realm ims.example.com): CCR(272)
 ```
 
 **`reload`** — re-reads `diameter.conf.xml` and atomically swaps the template tree. In-flight
-requests finish on the old tree; new requests use the new one; inbound dispatch handlers are
-re-registered without a double-registration window. The freeDiameter core (peers, connections)
+requests finish on the old tree; new requests use the new one. Inbound dispatch handlers are
+persistent (one per application id), so reload only adds handlers for new application ids; an
+application removed from the config simply answers `3001` from then on. A `<define>` for an AVP the dictionary already knows is ignored (the dictionary always wins),
+so changing an existing AVP's type needs a restart; new defines, templates and settings apply. The freeDiameter core (peers, connections)
 is untouched — to change *peers*, edit `freeDiameter.conf` and restart FreeSWITCH.
 
 **`request`** — send a request without a call. `avp:<var>=<value>` pairs act as the channel
@@ -830,6 +922,19 @@ AVP-User-Data: <Sh-Data>...</Sh-Data>
 ```
 
 This is the fastest way to smoke-test connectivity and templates — no dialplan, no call.
+
+Return convention: `+OK <result>` only when an answer arrived (`OK`); `TIMEOUT` and `SEND_FAILED`
+come back as `-ERR TIMEOUT` / `-ERR SEND_FAILED`, so ESL clients can treat the `+OK`/`-ERR` prefix
+as success/failure. Other errors: `-ERR LOCAL_MISSING_AVP <name>`, `-ERR LOCAL_BAD_REQUEST unknown
+app/command`, `-ERR LOCAL_ENCODE_ERROR`, `-ERR no such channel <uuid>` (bad `uuid=`), and `-ERR too
+many arguments` (fewer than 24 tokens are accepted). A blank command prints the usage line.
+
+**`answer`** — reply to a held inbound request (§11):
+
+```
+freeswitch@internal> diameter answer id=7 result=DIAMETER_AUTHORIZATION_REJECTED
++OK
+```
 
 ---
 
@@ -854,6 +959,7 @@ Both events are `CUSTOM` with these subclasses (subscribe:
 |---|---|
 | `DM-Command-Code` | e.g. `309` |
 | `DM-Application-Id` | e.g. `16777217` |
+| `DM-Request-Id` | Only for commands with `answer-timeout-ms`: the id to pass to `diameter answer` |
 | `AVP-*` | Every decoded request AVP |
 
 Use cases: microservice-style charging logic that never touches the dialplan (fire-and-forget +
@@ -870,9 +976,11 @@ scripted Python HSS/OCS, an integration suite, and a valgrind gate. **No real IM
 
 | Path | What it is |
 |---|---|
-| `tests/fs_sandbox/` | Minimal single-file FreeSWITCH config (own event socket on `127.0.0.1:8021`, test dialplan extensions 9001–9004, diameter config), a launcher (`start_fs.sh`, everything under `/tmp/dm_fs/`), and a self-signed-cert generator |
-| `tests/peer/` | `test_peer.py` — a real Diameter server on `127.0.0.1:3868` built on the [`python-diameter`](https://pypi.org/project/python-diameter/) package. Answers Sh UDR with a canned profile and Ro CCR with granted quota. Modes: `normal`, `silent` (never answers → tests TIMEOUT), `error` (answers 5012), `pnr` (sends you a PNR after 6 s) |
-| `tests/run_integration.sh` | The suite: 9 scenarios, 14 assertions |
+| `tests/fs_sandbox/` | Minimal single-file FreeSWITCH config (own event socket on `127.0.0.1:8021`, test dialplan extensions 9001–9010, diameter config), a launcher (`start_fs.sh`, everything under `/tmp/dm_fs/`), and a self-signed-cert generator |
+| `tests/peer/` | `test_peer.py` — a real Diameter server on `127.0.0.1:3868` built on the [`python-diameter`](https://pypi.org/project/python-diameter/) package. Answers Sh UDR with a canned profile and Ro CCR with granted quota. Modes: `normal`, `silent` (never answers → tests TIMEOUT), `error` (answers 5012), `pnr` (sends you a PNR after 6 s), `bigdata` (4 KB User-Data), `binary` (NUL/CR/LF in User-Data), `ro_once`, `inbound` (sends PUR + SNR) |
+| `tests/esl_answer.py` | Tiny ESL client that answers a held inbound request via `diameter answer` (used by the `answer_script` scenario) |
+| `tests/test_num.c` | Unit test for the strict number parsers and result-class mapping (`make test`, no FreeSWITCH needed) |
+| `tests/run_integration.sh` | The suite: 18 scenarios, 47 assertions |
 | `tests/run_valgrind.sh` | Boots FS under valgrind, runs an Sh round-trip, fails if any leak traces to module code |
 
 ### 14.2 One-time setup
@@ -887,7 +995,8 @@ grep -q mmtel.test /etc/hosts || \
 
 ```bash
 make && make install
-tests/run_integration.sh          # ~5 minutes; each scenario boots a fresh FS + peer
+make test                         # unit tests, instant
+tests/run_integration.sh          # ~10 minutes; each scenario boots a fresh FS + peer
 ```
 
 Expected:
@@ -907,11 +1016,16 @@ PASS: PNR auto-answered with 2001
 PASS: API request +OK OK
 PASS: API reload
 PASS: API request after reload
-== 14 passed, 0 failed
+== 47 passed, 0 failed
 ```
 
-Run a single scenario while developing: `tests/run_integration.sh sh_ok` (names: `sh_ok
-missing_avp faf ro_ok timeout error_code peer_down pnr api`).
+(The excerpt above lists the original assertions; the full run also covers repeated AVPs, hex/CR-LF
+handling, result classes, `diameter answer`, API error returns, and a `bad_config` scenario that
+boots FreeSWITCH with deliberately broken configs and checks the module refuses to load.)
+
+Run a single scenario while developing: `tests/run_integration.sh sh_ok` (names: `sh_ok sh_bigdata
+missing_avp faf ro_ok timeout error_code peer_down pnr api stale_vars rf_acct inbound
+input_validation repeat binary answer_script bad_config`). Unit tests: `make test`.
 
 ### 14.4 Manual poking
 
@@ -961,8 +1075,11 @@ validation (see Troubleshooting).
 | `diameter_result=OK`, code `5005`/`5xxx` and it worked before | The *peer* rejected your request — a mandatory AVP it expects is missing from your template (5005 = MISSING_AVP; the answer's `AVP-Failed-AVP_*` headers name it) |
 | Request sent, peer answered (visible in tcpdump), still `TIMEOUT` | The answer failed *our* dictionary-rules validation and freeDiameter discarded it. Run FS in the foreground (`freeswitch -nf ...`) — freeDiameter prints the exact conflicting rule (classic case: an emulator omitting CC-Request-Type/Number in a CCA) |
 | `unload` + `load mod_diameter` fails | Expected — freeDiameter can't re-initialize in-process (§3.3). Restart FreeSWITCH |
+| Module fails to load with `duplicate application…`, `duplicate command…`, `must be a positive integer`, `repeat needs…`, or `…unsigned 32-bit…` | Config validation (§5.1, §5.5) — the log line names the offending element |
+| `diameter_avp_<Name>` is cut short | The value has an embedded NUL — read `diameter_avp_<Name>-hex` for the full bytes |
+| Inbound request answered with the default although my script replied | The reply came after `answer-timeout-ms`, or used the wrong `DM-Request-Id` (`-ERR no pending request`) |
 | Reload says `-ERR reload failed, kept previous config` | The new XML is invalid; the log names the problem. The old config keeps serving — fix and reload again |
-| Decoded variable is empty but the AVP is in the answer | Name mismatch: the flattened name includes **every** nesting level (`..._Granted-Service-Unit_CC-Time`, not `..._CC-Time`). Check the DEBUG log lines `diameter: decoded AVP-...=...` for the exact names |
+| Decoded variable is empty but the AVP is in the answer | Name mismatch: the flattened name includes **every** nesting level (`..._Granted-Service-Unit_CC-Time`, not `..._CC-Time`). Check the DEBUG log lines `diameter: decoded AVP-...` for the exact names (values are logged only with `log-avp-values=true`) |
 
 Log level: the module logs decode results at DEBUG and lifecycle at NOTICE/INFO —
 `fsctl loglevel debug` + `grep "diameter:"` shows everything it does.
@@ -975,8 +1092,9 @@ Log level: the module logs decode results at DEBUG and lifecycle at NOTICE/INFO 
 |---|---|---|
 | 1 | freeDiameter core initializes once per process | No module unload/reload cycle; restart FreeSWITCH. `diameter reload` (config only) is unaffected |
 | 2 | `Session-Id` is fresh per request unless pinned | Session-based Ro (CCR-I/U/T) needs the `diameter_session_id` variable set from the CCR-I answer's `diameter_avp_Session-Id` (§9.3). Unpinned requests each get a generated Session-Id |
-| 3 | OctetString decode buffer is 1 KB; NUL bytes truncate | Very large Sh profiles truncate in channel variables. Ceiling documented in `dm_codec.c`; raise the buffer if your profiles are bigger |
-| 4 | Inbound requests are always auto-answered 2001 | You can't answer a PNR with an error or defer it. Fine for notification-style traffic; scriptable answers would be an extension |
+| 3 | OctetStrings are cut at 64 KB and at the first NUL in the plain variable | Larger values are truncated with a WARNING. Binary values: use the `-hex` companion variable |
+| 4 | Inbound answers carry only a Result-Code | A script can choose it (`answer-timeout-ms` + `diameter answer`, §11) but can't add answer AVPs; the hold occupies a freeDiameter dispatch thread (max 10 s) |
+| 7 | `repeat="true"` stops at the first gap and caps at 64; no AVP-level index syntax beyond the `_N` suffix | Number your variables contiguously |
 | 5 | `diameter status` shows config + core state, not per-peer state or in-flight counts | Peer connectivity is visible in freeDiameter logging; there's no transaction registry by design |
 | 6 | Unload during in-flight requests relies on the +2 s safety timeout | Don't hot-unload under load (see #1 — you shouldn't anyway) |
 
