@@ -116,6 +116,19 @@ static void free_avp_list(dm_avp_tmpl_t *t)
 	}
 }
 
+/* DM_DT_TIME / DM_DT_ADDRESS when the AVP's derived dictionary type is Time / Address */
+int dm_avp_dtype(struct dict_object *avp)
+{
+	struct dict_object *type = NULL;
+	struct dict_type_data td;
+
+	if (fd_dict_search(fd_g_config->cnf_dict, DICT_TYPE, TYPE_OF_AVP, avp, &type, 0) != 0 || !type) return DM_DT_NONE;
+	if (fd_dict_getval(type, &td) != 0 || !td.type_name) return DM_DT_NONE;
+	if (!strcmp(td.type_name, "Time")) return DM_DT_TIME;
+	if (!strcmp(td.type_name, "Address")) return DM_DT_ADDRESS;
+	return DM_DT_NONE;
+}
+
 /* returns NULL and sets *err on any invalid/unresolvable AVP */
 static dm_avp_tmpl_t *parse_avp_list(switch_xml_t parent, int *err)
 {
@@ -145,6 +158,7 @@ static dm_avp_tmpl_t *parse_avp_list(switch_xml_t parent, int *err)
 		}
 		fd_dict_getval(t->dict_avp, &ad);
 		t->basetype = ad.avp_basetype;
+		t->dtype = dm_avp_dtype(t->dict_avp);
 
 		if (source && !strcasecmp(source, "var")) t->source = DM_SRC_VAR;
 		else if (source && !strcasecmp(source, "const")) t->source = DM_SRC_CONST;

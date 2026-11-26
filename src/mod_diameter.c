@@ -245,6 +245,65 @@ static int pending_answer(uint64_t id, const char *result)
 	return rc;
 }
 
+/* Turns *msg (a request) into its answer carrying `result`. 0 ok; on failure *msg is freed/NULL. */
+static int dm_make_answer(struct msg **msg, const char *result)
+{
+	if (fd_msg_new_answer_from_req(fd_g_config->cnf_dict, msg, 0) != 0) {
+		fd_msg_free(*msg);
+		*msg = NULL;
+		return -1;
+	}
+	if (fd_msg_rescode_set(*msg, (char *)result, NULL, NULL, 1) != 0) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "diameter: unknown answer-result '%s', using DIAMETER_UNABLE_TO_COMPLY\n", result);
+		fd_msg_rescode_set(*msg, "DIAMETER_UNABLE_TO_COMPLY", NULL, NULL, 1);
+	}
+	return 0;
+}
+
+typedef struct {
+	struct msg *req;
+	dm_pending_t *pend;
+	uint32_t wait_ms;
+	char result[64];
+} dm_async_t;
+
+static volatile int async_inflight;   /* shutdown waits for workers before tearing the core down */
+
+static void *dm_answer_worker(void *arg)
+{
+	dm_async_t *w = arg;
+	struct msg *m = w->req;
+
+	pending_wait_free(w->pend, w->wait_ms, w->result, sizeof(w->result));   /* keeps default on timeout */
+	if (dm_make_answer(&m, w->result) == 0 && fd_msg_send(&m, NULL, NULL) != 0) {
+		fd_msg_free(m);
+	}
+	free(w);
+	__sync_fetch_and_sub(&async_inflight, 1);
+	return NULL;
+}
+
+/* Takes ownership of *msg on success (sets it NULL). */
+static int dm_answer_async(struct msg **msg, dm_pending_t *pend, uint32_t wait_ms, const char *result)
+{
+	pthread_t th;
+	dm_async_t *w = calloc(1, sizeof(*w));
+
+	if (!w) return -1;
+	w->req = *msg; w->pend = pend; w->wait_ms = wait_ms;
+	snprintf(w->result, sizeof(w->result), "%s", result);
+	__sync_fetch_and_add(&async_inflight, 1);
+	if (pthread_create(&th, NULL, dm_answer_worker, w) != 0) {
+		__sync_fetch_and_sub(&async_inflight, 1);
+		free(w);
+		return -1;
+	}
+	pthread_detach(th);
+	*msg = NULL;
+	return 0;
+}
+
 /* freeDiameter dispatch thread: fire diameter::request, answer 2001 (or the
  * command's answer-result, or whatever a script sends via `diameter answer`).
  * One handler per application id, registered once and never unregistered on
@@ -273,7 +332,7 @@ static int dm_server_cb(struct msg **msg, struct avp *avp, struct session *sess,
 	for (a = globals.cfg ? globals.cfg->apps : NULL; a; a = a->next) {
 		if (a->id != hdr->msg_appl) continue;
 		for (c = a->commands; c; c = c->next) {
-			if (c->code != hdr->msg_code) continue;
+			if (c->code != hdr->msg_code || c->avps) continue;   /* commands with <avp> children are outbound templates */
 			configured = 1;
 			snprintf(result, sizeof(result), "%s", c->answer_result ? c->answer_result : "DIAMETER_SUCCESS");
 			wait_ms = c->answer_timeout_ms;
@@ -301,19 +360,20 @@ static int dm_server_cb(struct msg **msg, struct avp *avp, struct session *sess,
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
 						  "diameter: inbound request app %u cmd %u -> fired diameter::request\n",
 						  hdr->msg_appl, hdr->msg_code);
-		if (pend) pending_wait_free(pend, wait_ms, result, sizeof(result));   /* keeps default on timeout */
+		if (pend) {
+			/* don't park a freeDiameter dispatch thread (they also deliver answers to our own
+			 * requests): hand the request to a worker, which sends the answer itself */
+			if (dm_answer_async(msg, pend, wait_ms, result) == 0) {
+				*act = DISP_ACT_CONT;   /* *msg == NULL: handled, worker answers */
+				return 0;
+			}
+			pending_wait_free(pend, 0, result, sizeof(result));   /* no worker: answer with the default */
+		}
 	}
 
-	if (fd_msg_new_answer_from_req(fd_g_config->cnf_dict, msg, 0) != 0) {
-		fd_msg_free(*msg);
-		*msg = NULL;
+	if (dm_make_answer(msg, result) != 0) {
 		*act = DISP_ACT_CONT;
 		return 0;
-	}
-	if (fd_msg_rescode_set(*msg, result, NULL, NULL, 1) != 0) {
-		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
-						  "diameter: unknown answer-result '%s', using DIAMETER_UNABLE_TO_COMPLY\n", result);
-		fd_msg_rescode_set(*msg, "DIAMETER_UNABLE_TO_COMPLY", NULL, NULL, 1);
 	}
 	*act = DISP_ACT_SEND;
 	return 0;
@@ -574,6 +634,7 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_diameter_shutdown)
 		 * frees its dispatch lists). No cfg lock: unregister waits for in-flight
 		 * callbacks, which take the read lock. */
 		dm_server_unregister_all();
+		while (async_inflight) switch_yield(100000);   /* workers send their answers while the core is still up */
 		fd_core_shutdown();
 		fd_core_wait_shutdown_complete();
 	}

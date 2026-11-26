@@ -7,10 +7,14 @@
 
 typedef enum { DM_SRC_NONE = 0, DM_SRC_VAR, DM_SRC_CONST } dm_avp_source_t;
 
+/* RFC 6733 derived types that are not plain octets on the wire */
+enum { DM_DT_NONE = 0, DM_DT_TIME, DM_DT_ADDRESS };
+
 typedef struct dm_avp_tmpl {
 	char *name;
 	struct dict_object *dict_avp;
 	enum dict_avp_basetype basetype;
+	int dtype;                      /* DM_DT_*: derived type needing conversion (octetstring-based) */
 	dm_avp_source_t source;
 	char *value;                    /* channel-variable name or const literal */
 	int mandatory;
@@ -57,6 +61,7 @@ typedef struct dm_config {
 	dm_dict_cache_t cache;
 } dm_config_t;
 
+int dm_avp_dtype(struct dict_object *avp);
 dm_config_t *dm_config_load(void);   /* NULL + ERROR log on failure */
 void dm_config_free(dm_config_t *cfg);
 dm_application_t *dm_config_find_app(dm_config_t *cfg, const char *name);

@@ -2,6 +2,9 @@
 #include "dm_num.h"
 #include <inttypes.h>
 #include <errno.h>
+#include <time.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 
 static int set_os_value(struct avp *avp, const char *s)
 {
@@ -37,7 +40,30 @@ static int add_u32_avp(msg_or_avp *parent, struct dict_object *model, uint32_t u
 	return 0;
 }
 
-#define DM_MAX_REPEAT 64   /* cap on repeat="true" iterations */
+/* Time (unix epoch seconds) and Address (IPv4/IPv6 text) are not plain octets on the
+ * wire (NTP seconds / family-prefixed); let the dictionary type's encoder convert.
+ * Returns 0 ok, -1 bad value. */
+static int set_derived_value(struct avp *avp, int dtype, const char *v)
+{
+	if (dtype == DM_DT_TIME) {
+		int64_t sv;
+		time_t tt;
+		if (dm_parse_i64(v, &sv, 0, UINT32_MAX)) return -1;
+		tt = (time_t)sv;
+		return fd_msg_avp_value_encode(&tt, avp) ? -1 : 0;
+	} else {
+		struct sockaddr_storage ss;
+		struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
+		struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&ss;
+		memset(&ss, 0, sizeof(ss));
+		if (inet_pton(AF_INET, v, &s4->sin_addr) == 1) ss.ss_family = AF_INET;
+		else if (inet_pton(AF_INET6, v, &s6->sin6_addr) == 1) ss.ss_family = AF_INET6;
+		else return -1;
+		return fd_msg_avp_value_encode(&ss, avp) ? -1 : 0;
+	}
+}
+
+#define DM_MAX_REPEAT 64  /* cap on repeat="true" iterations */
 
 static const char *lookup_value(dm_avp_tmpl_t *t, switch_channel_t *channel, switch_event_t *overrides,
 								const char *sfx)
@@ -101,6 +127,21 @@ static switch_status_t encode_one(dm_avp_tmpl_t *t, msg_or_avp *parent,
 				*err = strdup(t->name);
 				return SWITCH_STATUS_FALSE;
 			}
+			return SWITCH_STATUS_SUCCESS;
+		}
+		if (t->basetype == AVP_TYPE_OCTETSTRING && t->dtype) {
+			if (fd_msg_avp_new(t->dict_avp, 0, &avp) != 0) goto fderr;
+			if (set_derived_value(avp, t->dtype, v) != 0) {
+				fd_msg_free(avp);
+				*err = strdup(t->name);
+				return SWITCH_STATUS_FALSE;
+			}
+			if (fd_msg_avp_add(parent, MSG_BRW_LAST_CHILD, avp) != 0) {
+				fd_msg_free(avp);
+				goto fderr;
+			}
+			if (t->source == DM_SRC_VAR) (*varhits)++;
+			*emitted = 1;
 			return SWITCH_STATUS_SUCCESS;
 		}
 		memset(&val, 0, sizeof(val));
@@ -279,6 +320,22 @@ static void walk_avps(msg_or_avp *parent, const char *prefix, switch_event_t *ev
 				size_t binlen = 0;
 				switch (ad.avp_basetype) {
 				case AVP_TYPE_OCTETSTRING: {
+					int dt = dm_avp_dtype(model);
+					if (dt == DM_DT_TIME) {                  /* publish as unix epoch seconds */
+						time_t tt;
+						if (fd_msg_avp_value_interpret(a, &tt) == 0) {
+							snprintf(vbuf, sizeof(vbuf), "%lld", (long long)tt);
+							break;
+						}
+					} else if (dt == DM_DT_ADDRESS) {        /* publish as IPv4/IPv6 text */
+						struct sockaddr_storage ss;
+						if (fd_msg_avp_value_interpret(a, &ss) == 0 &&
+							inet_ntop(ss.ss_family, ss.ss_family == AF_INET ?
+									  (void *)&((struct sockaddr_in *)&ss)->sin_addr :
+									  (void *)&((struct sockaddr_in6 *)&ss)->sin6_addr, vbuf, sizeof(vbuf))) {
+							break;
+						}
+					}
 					/* ponytail: embedded NULs truncate; fine for signalling payloads.
 					 * Values > 1 KB heap-allocate (Sh User-Data XML runs to several KB);
 					 * 64 KB cap. */
