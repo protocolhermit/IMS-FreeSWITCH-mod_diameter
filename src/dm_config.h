@@ -5,7 +5,7 @@
 #include <freeDiameter/freeDiameter-host.h>
 #include <freeDiameter/libfdcore.h>
 
-typedef enum { DM_SRC_NONE = 0, DM_SRC_VAR, DM_SRC_CONST } dm_avp_source_t;
+typedef enum { DM_SRC_NONE = 0, DM_SRC_VAR, DM_SRC_CONST, DM_SRC_COUNTER } dm_avp_source_t;
 
 /* RFC 6733 derived types that are not plain octets on the wire */
 enum { DM_DT_NONE = 0, DM_DT_TIME, DM_DT_ADDRESS };
@@ -16,7 +16,7 @@ typedef struct dm_avp_tmpl {
 	enum dict_avp_basetype basetype;
 	int dtype;                      /* DM_DT_*: derived type needing conversion (octetstring-based) */
 	dm_avp_source_t source;
-	char *value;                    /* channel-variable name or const literal */
+	char *value;                    /* channel-variable name or const literal; counter: variable holding the last number sent */
 	int mandatory;
 	int repeat;                     /* emit one AVP per <var>, <var>_2, <var>_3 ... */
 	struct dm_avp_tmpl *children;   /* non-NULL => grouped */
@@ -38,6 +38,7 @@ typedef struct dm_application {
 	char *name;
 	uint32_t id;
 	uint32_t vendor_id;             /* 0 = none */
+	int keep_session;               /* 1 = reuse the Session-Id across requests of this app on a channel (Ro/Rf) */
 	int acct;                       /* 1 = carry Acct-Application-Id (Rf/base accounting) */
 	char *dest_realm;
 	struct dict_object *dict_app;

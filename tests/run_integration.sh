@@ -118,6 +118,8 @@ scenario_rf_acct() {
 	call 9006
 	expect_log "DM_TEST ext=9006 result=OK code=2001" "Rf ACR answered"
 	expect_peer "Rf ACR app-id avps \\[259\\]" "Rf ACR carries Acct-Application-Id only"
+	call 9041
+	expect_log "DM_TEST ext=9041 n=1 same=(.+)==\\1$" "counter AVP increments; keep-session reuses Session-Id"
 	stop_fs; stop_peer
 }
 

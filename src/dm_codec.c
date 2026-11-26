@@ -116,12 +116,18 @@ static switch_status_t encode_one(dm_avp_tmpl_t *t, msg_or_avp *parent,
 		return SWITCH_STATUS_SUCCESS;
 	} else {
 		const char *v = lookup_value(t, channel, overrides, sfx);
+		char cbuf[24];
 		union avp_value val;
 		char *end = NULL;
 		int64_t sv = 0;
 		uint64_t uv = 0;
 		int bad = 0;
 
+		if (t->source == DM_SRC_COUNTER && channel) {   /* CC-Request-Number etc.: 0 first, then +1 per request */
+			const char *last = switch_channel_get_variable(channel, t->value);
+			snprintf(cbuf, sizeof(cbuf), "%u", zstr(last) ? 0 : (unsigned)strtoul(last, NULL, 10) + 1);
+			v = cbuf;
+		}
 		if (zstr(v)) {          /* unset or empty: counts as missing */
 			if (t->mandatory && enforce) {
 				*err = strdup(t->name);
@@ -168,6 +174,7 @@ static switch_status_t encode_one(dm_avp_tmpl_t *t, msg_or_avp *parent,
 			fd_msg_free(avp);
 			goto fderr;
 		}
+		if (t->source == DM_SRC_COUNTER) switch_channel_set_variable(channel, t->value, cbuf);
 		if (t->source == DM_SRC_VAR) (*varhits)++;
 		*emitted = 1;
 		return SWITCH_STATUS_SUCCESS;
@@ -238,7 +245,12 @@ switch_status_t dm_codec_encode(dm_config_t *cfg, dm_application_t *app, dm_comm
 		 * back as diameter_avp_Session-Id, so scripts can carry it forward).
 		 * Otherwise generate a fresh one. */
 		const char *sid = NULL;
-		if (overrides) sid = switch_event_get_header(overrides, "diameter_session_id");
+		char kname[96];
+		if (app->keep_session && channel) {   /* Ro/Rf: do_request stores the first answer's Session-Id here */
+			snprintf(kname, sizeof(kname), "diameter_session_id_%s", app->name);
+			sid = switch_channel_get_variable(channel, kname);
+		}
+		if (!sid && overrides) sid = switch_event_get_header(overrides, "diameter_session_id");
 		if (!sid && channel) sid = switch_channel_get_variable(channel, "diameter_session_id");
 		if (!zstr(sid)) {
 			if (add_os_avp(m, cfg->cache.session_id, sid) != 0) goto fail;
@@ -326,7 +338,7 @@ static void walk_avps(msg_or_avp *parent, const char *prefix, switch_event_t *ev
 				char vbuf[1024];
 				char *vptr = vbuf;
 				const uint8_t *bin = NULL;   /* set when the octets look binary: also emit -hex */
-				size_t binlen = 0;
+				size_t binlen = 0, trunc_from = 0;
 				switch (ad.avp_basetype) {
 				case AVP_TYPE_OCTETSTRING: {
 					int dt = dm_avp_dtype(model);
@@ -348,11 +360,11 @@ static void walk_avps(msg_or_avp *parent, const char *prefix, switch_event_t *ev
 					/* ponytail: embedded NULs truncate; fine for signalling payloads.
 					 * Values > 1 KB heap-allocate (Sh User-Data XML runs to several KB);
 					 * 64 KB cap. */
-					size_t n = ah->avp_value->os.len;
+					size_t n = ah->avp_value->os.len, origlen = n;
 					if (n > 65535) {
 							switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
 											  "diameter: AVP %s truncated from %zu to 65535 bytes\n", flat, n);
-							n = 65535;
+							n = 65535; trunc_from = origlen;
 						}
 					if (n > sizeof(vbuf) - 1) {
 						vptr = malloc(n + 1);
@@ -389,6 +401,12 @@ static void walk_avps(msg_or_avp *parent, const char *prefix, switch_event_t *ev
 				{
 					char fn[512];
 					add_avp_header(ev, flat, vptr, fn, sizeof(fn));
+					if (trunc_from) {   /* make cut-off XML detectable instead of silently malformed */
+						char tname[540], tval[24];
+						snprintf(tname, sizeof(tname), "AVP-%s-truncated", fn);
+						snprintf(tval, sizeof(tval), "%zu", trunc_from);
+						switch_event_add_header_string(ev, SWITCH_STACK_BOTTOM, tname, tval);
+					}
 					if (bin) {
 						char *hex = malloc(binlen * 2 + 1), hname[520];
 						if (hex) {

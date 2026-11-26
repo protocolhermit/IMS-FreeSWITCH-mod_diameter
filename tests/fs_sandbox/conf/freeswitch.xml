@@ -61,10 +61,10 @@
             <answer><avp name="Origin-State-Id" source="const" value="43"/></answer>
           </command>
         </application>
-        <application id="3" name="Rf" dest-realm="mmtel.test">
+        <application id="3" name="Rf" dest-realm="mmtel.test" keep-session="true">
           <command code="271" name="ACR">
             <avp name="Accounting-Record-Type" source="const" value="1" mandatory="true"/>
-            <avp name="Accounting-Record-Number" source="const" value="0" mandatory="true"/>
+            <avp name="Accounting-Record-Number" source="counter" value="rf_n" mandatory="true"/>
           </command>
         </application>
         <application id="4" name="Ro" dest-realm="mmtel.test">
@@ -196,6 +196,15 @@
           <action application="set" data="caller_id_number_3=1003"/>
           <action application="diameter_request" data="app=Ro command=CCR"/>
           <action application="log" data="NOTICE DM_TEST ext=9010 result=${diameter_result} class=${diameter_result_class}"/>
+        </condition>
+      </extension>
+      <extension name="rf_acr_twice">
+        <condition field="destination_number" expression="^9041$">
+          <action application="answer"/>
+          <action application="diameter_request" data="app=Rf command=ACR"/>
+          <action application="set" data="sid1=${diameter_avp_Session-Id}"/>
+          <action application="diameter_request" data="app=Rf command=ACR"/>
+          <action application="log" data="NOTICE DM_TEST ext=9041 n=${rf_n} same=${diameter_avp_Session-Id}==${sid1}"/>
         </condition>
       </extension>
       <extension name="rf_acr">

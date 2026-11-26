@@ -102,15 +102,21 @@ static void set_avp_var(switch_channel_t *channel, const char *name, const char 
 	}
 }
 
-/* 1 if at least one peer is in OPEN state */
-static int any_peer_open(void)
+/* 1 if a peer is OPEN and can take this application (advertised it, or is a relay):
+ * an open HSS must not make an Ro request look deliverable when the OCS is down */
+static int peer_open_for(uint32_t app_id)
 {
-	struct fd_list *l;
+	struct fd_list *l, *a;
 	int open = 0;
 
 	pthread_rwlock_rdlock(&fd_g_peers_rw);
 	for (l = fd_g_peers.next; l != &fd_g_peers && !open; l = l->next) {
-		open = fd_peer_get_state((struct peer_hdr *)l) == STATE_OPEN;
+		struct peer_hdr *ph = (struct peer_hdr *)l;
+		if (fd_peer_get_state(ph) != STATE_OPEN) continue;
+		open = ph->info.runtime.pir_relay;
+		for (a = ph->info.runtime.pir_apps.next; !open && a != &ph->info.runtime.pir_apps; a = a->next) {
+			open = ((struct fd_app *)a)->appid == app_id;
+		}
 	}
 	pthread_rwlock_unlock(&fd_g_peers_rw);
 	return open;
@@ -126,7 +132,8 @@ static void do_request(switch_core_session_t *session, const char *app_name, con
 	struct msg *m = NULL;
 	char *err = NULL;
 	dm_transaction_t *tx;
-	int sanitize;
+	int sanitize, keep_session;
+	char app_nm[64];
 
 	if (!faf) clear_results(channel);
 
@@ -141,7 +148,9 @@ static void do_request(switch_core_session_t *session, const char *app_name, con
 	if (!timeout) timeout = globals.cfg->default_timeout_ms;
 	if (timeout > DM_MAX_TIMEOUT_MS) timeout = DM_MAX_TIMEOUT_MS;
 	sanitize = globals.cfg->sanitize_crlf;
-	if (globals.cfg->fail_fast && !any_peer_open()) {
+	keep_session = app->keep_session;
+	snprintf(app_nm, sizeof(app_nm), "%s", app->name);   /* app is freed by a reload once the lock drops */
+	if (globals.cfg->fail_fast && !peer_open_for(app->id)) {
 		switch_thread_rwlock_unlock(globals.cfg_rwlock);
 		local_error(channel, "NO_PEER", "no Diameter peer in OPEN state");
 		return;
@@ -182,6 +191,12 @@ static void do_request(switch_core_session_t *session, const char *app_name, con
 				set_avp_var(channel, varname, h->value, sanitize);
 			}
 		}
+	}
+	if (keep_session) {   /* CCR-U/T and ACR interim/stop must reuse the first request's Session-Id */
+		char kname[96];
+		const char *sid = switch_channel_get_variable(channel, "diameter_avp_Session-Id");
+		snprintf(kname, sizeof(kname), "diameter_session_id_%s", app_nm);
+		if (sid && zstr(switch_channel_get_variable(channel, kname))) switch_channel_set_variable(channel, kname, sid);
 	}
 	dm_tx_unref(tx);
 }
@@ -689,7 +704,7 @@ SWITCH_STANDARD_API(diameter_api_function)
 		}
 		if (!timeout) timeout = globals.cfg->default_timeout_ms;
 		if (timeout > DM_MAX_TIMEOUT_MS) timeout = DM_MAX_TIMEOUT_MS;
-		if (globals.cfg->fail_fast && !any_peer_open()) {
+		if (globals.cfg->fail_fast && !peer_open_for(app->id)) {
 			switch_thread_rwlock_unlock(globals.cfg_rwlock);
 			stream->write_function(stream, "-ERR NO_PEER no Diameter peer in OPEN state\n");
 			goto req_done;

@@ -1,0 +1,23 @@
+<!-- 3GPP TS 29.329 (Sh) / 29.229 (Cx) AVPs, all vendor 10415. Paste inside <dictionary> in
+     diameter.conf, or pull in with <X-PRE-PROCESS cmd="include" data="/path/ims_dictionary.xml"/>.
+     AVPs the freeDiameter extensions already define are skipped (dictionary wins), so this is
+     safe to load alongside dict_dcca_3gpp. Enumerated AVPs are integer32 here: send the number. -->
+<define name="Public-Identity"       code="601" vendor-id="10415" base-type="octetstring"/>
+<define name="User-Identity"         code="700" vendor-id="10415" base-type="grouped"/>
+<define name="MSISDN"                code="701" vendor-id="10415" base-type="octetstring"/>
+<define name="User-Data"             code="702" vendor-id="10415" base-type="octetstring"/>
+<define name="Data-Reference"        code="703" vendor-id="10415" base-type="integer32"/>
+<define name="Service-Indication"    code="704" vendor-id="10415" base-type="octetstring"/>
+<define name="Subs-Req-Type"         code="705" vendor-id="10415" base-type="integer32"/>
+<define name="Requested-Domain"      code="706" vendor-id="10415" base-type="integer32"/>
+<define name="Current-Location"      code="707" vendor-id="10415" base-type="integer32"/>
+<define name="Identity-Set"          code="708" vendor-id="10415" base-type="integer32"/>
+<define name="Expiry-Time"           code="709" vendor-id="10415" base-type="octetstring"/>
+<define name="Send-Data-Indication"  code="710" vendor-id="10415" base-type="integer32"/>
+<define name="DSAI-Tag"              code="711" vendor-id="10415" base-type="octetstring"/>
+<define name="One-Time-Notification" code="712" vendor-id="10415" base-type="integer32"/>
+<define name="Requested-Nodes"       code="713" vendor-id="10415" base-type="unsigned32"/>
+<define name="Serving-Node-Indication" code="714" vendor-id="10415" base-type="integer32"/>
+<define name="Repository-Data-ID"    code="715" vendor-id="10415" base-type="grouped"/>
+<define name="Sequence-Number"       code="716" vendor-id="10415" base-type="unsigned32"/>
+<define name="UDR-Flags"             code="719" vendor-id="10415" base-type="unsigned32"/>

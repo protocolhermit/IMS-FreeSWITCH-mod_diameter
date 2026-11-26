@@ -23,6 +23,15 @@ sudo make install        # copies mod_diameter.so to FreeSWITCH modules dir
 
 Load in `modules.conf.xml`: `<load module="mod_diameter"/>`.
 
+## IMS / MMTEL notes
+
+- **Dictionary:** [docs/ims_dictionary.xml](docs/ims_dictionary.xml) has the Sh/Cx AVP `<define>`s (Public-Identity, User-Data, Data-Reference, ...). Ro/Rf IMS AVPs (Service-Information, IMS-Information) come from freeDiameter's `dict_dcca_3gpp`.
+- **Identity:** feed `Public-Identity` / `Calling-Party-Address` from a *trusted* variable (the served user from P-Asserted-Identity / P-Served-User), not from `sip_to_uri` or other UE-supplied headers. The `sip_to_uri` in the examples below stands for a value your dialplan has already validated.
+- **Charging state:** `source="counter"` emits 0, then +1 on every request, keeping the last number in the named channel variable (`CC-Request-Number`, `Accounting-Record-Number`). `keep-session="true"` on an `<application>` makes later requests on the same channel reuse the first answer's Session-Id (CCR-I/U/T, ACR start/interim/stop). `billsec` may not be final inside `diameter_on_hangup`; set the Used-Service-Unit variable yourself if you need exact usage.
+- **Inbound RAR/ASR/PNR:** declare them as `<command code="258" name="RAR"/>` (no `<avp>` children) to get a `diameter::request` event instead of 3001.
+- **Latency:** `diameter_request` blocks the channel thread until the answer or timeout. For call-setup paths keep `timeout=` low (or use `fire-and-forget=true` and consume the `diameter::answer` event). `fail-fast` returns NO_PEER at once when no OPEN peer advertises the application. There is no built-in Sh response cache.
+- **Truncation:** an octet-string AVP over 65,535 bytes is cut and flagged with an extra `AVP-<name>-truncated=<original length>` header (event and `diameter_avp_<name>-truncated` channel variable). Check it before parsing User-Data.
+
 ## Configuration (`diameter.conf`)
 
 ```xml

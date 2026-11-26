@@ -189,6 +189,7 @@ static dm_avp_tmpl_t *parse_avp_list(switch_xml_t parent, int *err)
 
 		if (source && !strcasecmp(source, "var")) t->source = DM_SRC_VAR;
 		else if (source && !strcasecmp(source, "const")) t->source = DM_SRC_CONST;
+		else if (source && !strcasecmp(source, "counter")) t->source = DM_SRC_COUNTER;
 		else t->source = DM_SRC_NONE;
 		if (value) t->value = strdup(value);
 
@@ -342,6 +343,7 @@ dm_config_t *dm_config_load(void)
 				app->vendor_id = avendor;
 			}
 			app->dest_realm = strdup(realm);
+			app->keep_session = switch_true(switch_xml_attr_soft(ax, "keep-session"));
 			{
 				/* Base accounting (Rf, app 3) uses Acct-Application-Id; default on for id 3 */
 				const char *acct = switch_xml_attr(ax, "acct");
