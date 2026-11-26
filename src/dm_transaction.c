@@ -23,7 +23,7 @@ static dm_transaction_t *tx_alloc(int faf, const char *uuid, const char *app_nam
 	switch_assert(tx);
 	pthread_mutex_init(&tx->mu, NULL);
 	pthread_cond_init(&tx->cond, NULL);
-	tx->refs = faf ? 1 : 2;          /* callback ref (+ waiter ref unless fire-and-forget) */
+	tx->refs = 2;                    /* callback ref + caller ref (fire-and-forget callers just unref) */
 	tx->faf = faf;
 	tx->uuid = uuid ? strdup(uuid) : NULL;
 	tx->app_name = strdup(app_name);
@@ -149,7 +149,7 @@ dm_transaction_t *dm_tx_send(struct msg **pmsg, uint32_t timeout_ms, int fire_an
 		pthread_mutex_unlock(&tx->mu);
 		return tx;
 	}
-	return fire_and_forget ? NULL : tx;
+	return tx;
 }
 
 void dm_tx_wait(dm_transaction_t *tx, uint32_t timeout_ms)

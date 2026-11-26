@@ -59,7 +59,7 @@ scenario_missing_avp() {
 scenario_faf() {
 	start_peer normal; start_fs
 	call 9004 5
-	expect_log "DM_TEST ext=9004 dispatched" "fire-and-forget returns immediately"
+	expect_log "DM_TEST ext=9004 dispatched result=$" "fire-and-forget leaves no SEND_FAILED"
 	expect_log "diameter: Sh UDR -> OK \(event fired\)" "fire-and-forget answer event fired"
 	stop_fs; stop_peer
 }

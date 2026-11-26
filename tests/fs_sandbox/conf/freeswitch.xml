@@ -210,7 +210,7 @@
           <action application="answer"/>
           <action application="set" data="sip_to_uri=sip:alice@ims.test"/>
           <action application="diameter_request" data="app=Sh command=UDR fire-and-forget=true"/>
-          <action application="log" data="NOTICE DM_TEST ext=9004 dispatched"/>
+          <action application="log" data="NOTICE DM_TEST ext=9004 dispatched result=${diameter_result}"/>
           <action application="sleep" data="3000"/>
         </condition>
       </extension>

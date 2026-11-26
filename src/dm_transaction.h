@@ -8,8 +8,9 @@
 typedef struct dm_transaction dm_transaction_t;
 
 /* Consumes *pmsg in every case (sent, or freed on failure).
- * fire_and_forget != 0: returns NULL; context is self-managed, results only via ESL event.
- * Otherwise returns a tx; call dm_tx_wait(), read results, then dm_tx_unref(). */
+ * Returns NULL only if a fire_and_forget send failed. Otherwise returns a tx: fire_and_forget
+ * callers just dm_tx_unref() it (results only via the ESL event); others dm_tx_wait(), read
+ * results, then dm_tx_unref(). */
 dm_transaction_t *dm_tx_send(struct msg **pmsg, uint32_t timeout_ms, int fire_and_forget,
 							 const char *uuid, const char *app_name, const char *cmd_name);
 void dm_tx_wait(dm_transaction_t *tx, uint32_t timeout_ms);

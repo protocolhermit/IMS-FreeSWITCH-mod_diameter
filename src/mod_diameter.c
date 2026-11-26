@@ -158,6 +158,7 @@ static void do_request(switch_core_session_t *session, const char *app_name, con
 
 	if (faf) {
 		if (!tx) local_error(channel, "SEND_FAILED", NULL);
+		else dm_tx_unref(tx);
 		return;
 	}
 
