@@ -95,12 +95,13 @@ Load in `modules.conf.xml`: `<load module="mod_diameter"/>`.
 
 | Variable | Values / Notes |
 |---|---|
-| `diameter_result` | `OK` \| `TIMEOUT` \| `SEND_FAILED` \| `LOCAL_MISSING_AVP` \| `LOCAL_ENCODE_ERROR` \| `LOCAL_BAD_REQUEST` |
+| `diameter_result` | `OK` \| `TIMEOUT` \| `SEND_FAILED` \| `LOCAL_MISSING_AVP` \| `LOCAL_ENCODE_ERROR` \| `LOCAL_BAD_REQUEST` \| `NO_PEER` (only with `fail-fast`) |
 | `diameter_result_code` | Numeric Result-Code from the answer (e.g. `2001`, `5012`) |
 | `diameter_avp_<Name>` | Top-level AVP value; e.g. `diameter_avp_User-Data` |
 | `diameter_avp_<Parent>_<Child>` | Grouped AVP child; e.g. `diameter_avp_Multiple-Services-Credit-Control_Granted-Service-Unit_CC-Time` |
 | `diameter_avp_<Name>_2`, `_3`, … | Repeated AVP instances |
-| `diameter_error_detail` | Human-readable encode error when result is `LOCAL_MISSING_AVP` |
+| `diameter_error_detail` | Offending AVP name / reason when the result is a `LOCAL_*` error or `NO_PEER` |
+| `diameter_session_id` | *Input.* Pins the Session-Id of following requests (session-based Ro) |
 
 **Fire-and-forget** (`fire-and-forget=true`): the app returns immediately; no channel variables
 are set. Results arrive only via the `diameter::answer` ESL event.
@@ -112,60 +113,56 @@ diameter status
 diameter reload
 diameter request app=<name> command=<name> [uuid=<channel-uuid>] [timeout=<ms>] \
     [avp:<VarName>=<value> ...]
+diameter answer id=<DM-Request-Id> result=<DIAMETER_RESULT_NAME | exp:<vendor>:<code>>
+diameter ^^<sep> request<sep>app=...<sep>avp:x=a b      # custom separator: values may contain spaces
 ```
 
-`reload` re-parses `diameter.conf` without restarting the freeDiameter core.
-`request` blocks until the answer arrives and prints `+OK <result>` plus decoded headers.
+`status` shows the core state, applications and each peer's connection state. `reload` re-parses
+`diameter.conf` without restarting the freeDiameter core. `request` blocks until the answer arrives
+and prints `+OK <result>` plus decoded headers.
 
 ## ESL Events
 
-### `diameter::answer` (response to a fire-and-forget request)
+### `diameter::answer` (every answer or timeout, waited or fire-and-forget)
 
 Headers: `DM-Result`, `DM-Result-Code`, `DM-Application`, `DM-Command`,
 `DM-Channel-UUID`, plus `AVP-<Name>: <value>` for each decoded AVP.
 
 ### `diameter::request` (inbound Diameter request received)
 
-Headers: `DM-Command-Code`, `DM-Application-Id`, plus `AVP-<Name>: <value>`.
-The module auto-answers with `DIAMETER_SUCCESS (2001)`.
+Headers: `DM-Command-Code`, `DM-Application-Id`, `DM-Request-Id` (only for commands with
+`answer-timeout-ms`), plus `AVP-<Name>: <value>`. The module answers with the command's
+`answer-result` (default `DIAMETER_SUCCESS`), or with what a script sends via `diameter answer`.
 
 ## Testing
 
 ```bash
 tests/peer/setup_venv.sh          # one-time: create Python venv for the test HSS/OCS peer
-tests/run_integration.sh          # 11-assertion suite across 8 scenarios (expect 11 passed, 0 failed)
+make install && tests/run_integration.sh   # 62 assertions, 25 scenarios (expect 62 passed, 0 failed)
 tests/run_valgrind.sh             # valgrind leak gate for one Sh round-trip
 ```
 
+The sandbox loads the *installed* module, so always `make install` first — a stale `.so` makes the
+suite test old code.
+
 ## Known Limits
 
-1. **No unload/reload of the freeDiameter core.** `fd_core_initialize()` cannot run twice in one
-   process. `unload mod_diameter` + `load mod_diameter` in the same FreeSWITCH instance will fail.
-   Restart FreeSWITCH instead. (`diameter reload` is unaffected — it never restarts the core.)
+Full list with workarounds: [guide §16](docs/mod_diameter_guide.md#16-known-limitations). The ones to know first:
 
-2. **Diameter error answers report as `OK`.** A non-2xxx Result-Code from the peer sets
-   `diameter_result=OK` and `diameter_result_code=<code>`. A local routing failure (3002
-   UNABLE_TO_DELIVER) or no-peer condition may produce `OK code=3002` or `TIMEOUT`.
-
-3. **Binary AVP values with NUL bytes truncate at the first NUL.** OctetString decode
-   handles values up to 64 KB (heap-allocated above 1 KB); embedded NULs still truncate
-   because values map to C-string channel variables.
-
-4. **Unload during in-flight transactions.** `mod_diameter_shutdown` shuts down the freeDiameter
-   core immediately. In-flight transactions rely on their +2s safety timeout to self-clean.
-
-5. **RTLD_GLOBAL promotion required.** FreeSWITCH dlopen()s modules `RTLD_LOCAL`. On load,
-   the module re-dlopen()s `libfdproto.so.6` and `libfdcore.so.6` with `RTLD_GLOBAL` so that
-   freeDiameter's `.fdx` dictionary extensions can resolve `fd_*` symbols at runtime.
-
-6. **Rf offline charging is config-only.** Add an `<application id="3" name="Rf" …>` block with
-   `<command code="271" name="ACR">` to `diameter.conf`. No code changes needed.
-
-7. **`Session-Id` is fresh per request unless pinned.** Set the `diameter_session_id` channel
-   variable (or `avp:diameter_session_id=...` on the API command) to pin the Session-Id — required
-   for session-based Ro charging (CCR-I/U/T must share one Session-Id per RFC 4006). Answers mirror
-   it back as `diameter_avp_Session-Id`, so a script can capture the CCR-I's Session-Id and set
-   `diameter_session_id` before CCR-U/T. When unset, each request gets a fresh generated Session-Id.
+1. **freeDiameter's core starts once per process.** `unload` + `load mod_diameter` is refused
+   (log says so); restart FreeSWITCH. `diameter reload` (config only) is unaffected.
+2. **A Diameter error answer reports `diameter_result=OK`.** Check `diameter_result_class` or
+   `diameter_result_code` for grant/deny. Local failures are `LOCAL_*`, `TIMEOUT`, `SEND_FAILED`,
+   or `NO_PEER` with `fail-fast`.
+3. **OctetStrings are cut at 64 KB and, in the plain variable, at the first NUL** — use the `-hex`
+   companion variable for binary data.
+4. **`Session-Id` is fresh per request unless pinned** with `diameter_session_id` (needed for
+   session-based Ro, RFC 4006).
+5. **`diameter_on_hangup` values are fixed when the app runs**, so it cannot report call duration;
+   use it as a fallback for closing a charging session.
+6. **A new application added by `diameter reload` isn't advertised to already-connected peers** —
+   reconnect them or restart FreeSWITCH.
+7. **Inbound answers carry a result plus literal `<answer>` AVPs only.**
 
 ## Repeated AVPs (`repeat="true"`)
 
@@ -216,7 +213,8 @@ dropped during a reload; removing an application from the config makes it answer
   `LOCAL_MISSING_AVP` naming the AVP. Unset *or empty* variables count as missing.
 - **Experimental-Result answers:** `answer-result` and `diameter answer id=<N> result=` accept
   `exp:<vendor>:<code>` (e.g. `exp:10415:5001`), answering with a grouped Experimental-Result
-  instead of a Result-Code. Answers carry no other AVPs.
+  instead of a Result-Code. Extra literal AVPs go in an `<answer><avp .../></answer>` child of the
+  command (`source="const"` only).
 - **Commands with `<avp>` children are outbound templates**; only commands without children are
   answered as a server. Commands with `answer-timeout-ms` are answered from a worker thread, so a
   slow `diameter answer` never blocks freeDiameter's dispatch thread.
