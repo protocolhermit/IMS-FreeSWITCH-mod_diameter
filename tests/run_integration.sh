@@ -241,7 +241,42 @@ scenario_api2() {
 	stop_fs; stop_peer
 }
 
-ALL="repeat binary answer_script bad_config sh_ok sh_bigdata missing_avp faf ro_ok timeout error_code peer_down pnr api stale_vars rf_acct inbound input_validation hangup api2"
+scenario_time_addr() {
+	start_peer normal; start_fs
+	call 9031
+	expect_peer "Ro Event-Timestamp len=4 epoch=1767225600" "Time AVP sent as 4-byte NTP seconds"
+	expect_peer "Ro Host-IP-Address 0001c0000207" "Address AVP sent family-prefixed (IPv4 192.0.2.7)"
+	expect_log "DM_TEST ext=9031 result=OK ts=1767225600 ip=198.51.100.9" "Time/Address AVPs decoded to epoch / dotted text"
+	call 9032
+	expect_log "DM_TEST ext=9032 result=LOCAL_MISSING_AVP detail=Host-IP-Address" "bad Address value rejected locally"
+	stop_fs; stop_peer
+}
+
+scenario_exp_answer() {
+	start_peer inbound
+	python3 "$DIR/esl_answer.py" exp:10415:5001 >/tmp/dm_fs/esl_answer.log 2>&1 & local esl=$!
+	start_fs
+	sleep 9
+	expect_peer "PUR experimental-result code 5001" "exp:<vendor>:<code> answered with Experimental-Result"
+	kill $esl 2>/dev/null
+	stop_fs; stop_peer
+}
+
+scenario_fail_fast() {
+	rm -rf /tmp/dm_fs/ffconf; cp -r "$DIR/fs_sandbox/conf" /tmp/dm_fs/ffconf
+	sed -i 's|<param name="default-timeout-ms" value="5000"/>|&<param name="fail-fast" value="true"/>|' /tmp/dm_fs/ffconf/freeswitch.xml
+	DM_CONF=/tmp/dm_fs/ffconf start_fs          # no peer running
+	local t0=$(date +%s)
+	$FS_CLI -x "diameter request app=Sh command=UDR avp:sip_to_uri=sip:bob@ims.test" 2>&1 | grep -q "^-ERR NO_PEER" \
+		&& { PASS=$((PASS+1)); echo "PASS: fail-fast: no OPEN peer -> -ERR NO_PEER"; } \
+		|| { FAIL=$((FAIL+1)); echo "FAIL: fail-fast NO_PEER"; }
+	[ $(( $(date +%s) - t0 )) -lt 3 ] \
+		&& { PASS=$((PASS+1)); echo "PASS: fail-fast returned immediately"; } \
+		|| { FAIL=$((FAIL+1)); echo "FAIL: fail-fast was slow"; }
+	stop_fs
+}
+
+ALL="repeat binary answer_script bad_config sh_ok sh_bigdata missing_avp faf ro_ok timeout error_code peer_down pnr api stale_vars rf_acct inbound input_validation hangup api2 time_addr exp_answer fail_fast"
 for s in ${*:-$ALL}; do "scenario_$s"; done
 echo "== $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

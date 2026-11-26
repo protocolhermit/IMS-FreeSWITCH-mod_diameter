@@ -56,6 +56,7 @@ typedef struct dm_dict_cache {
 typedef struct dm_config {
 	uint32_t default_timeout_ms;    /* default 5000 */
 	int sanitize_crlf;              /* replace CR/LF in AVP values copied to channel vars (default 1) */
+	int fail_fast;                  /* answer NO_PEER at once when no peer is in OPEN state (default 0: queue until timeout) */
 	int log_avp_values;             /* DEBUG-log AVP values, not just names (default 0: may hold subscriber data) */
 	dm_application_t *apps;
 	dm_dict_cache_t cache;

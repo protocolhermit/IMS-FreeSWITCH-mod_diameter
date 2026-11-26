@@ -197,7 +197,33 @@ occupies one freeDiameter dispatch thread, hence the 10 s cap.
 | `diameter_avp_<name>-hex` | Added next to any OctetString containing NUL/control bytes (the plain value stops at the first NUL) |
 | `sanitize-crlf` (setting, default `true`) | CR/LF in AVP values copied to channel variables become spaces, so they can't split a SIP header |
 | `log-avp-values` (setting, default `false`) | DEBUG log prints AVP values (may be subscriber data), not just names |
+| `fail-fast` (setting, default `false`) | `true`: with no peer in OPEN state a request fails at once with `diameter_result=NO_PEER` (API: `-ERR NO_PEER`) instead of waiting for the timeout |
 | `<define m-bit="must\|may\|must-not">` | M-bit rule for a defined AVP (default `must`) |
 
 Reload (`diameter reload`) keeps the existing dispatch handlers, so inbound requests are never
 dropped during a reload; removing an application from the config makes it answer `3001`.
+
+## Charging teardown, Time/Address AVPs, answers, API
+
+- **`diameter_on_hangup app=<A> command=<C> [timeout=<ms>] [set:<var>=<val> ...]`** queues a
+  fire-and-forget request sent when the channel hangs up, however the call ends (Ro CCR-Terminate,
+  Rf ACR-Stop). `set:` tokens are applied just before sending, e.g.
+  `diameter_on_hangup app=Ro command=CCR set:cc_request_type=3 set:cc_request_number=2`.
+  Call it once per request to queue; results arrive only as `diameter::answer` events.
+- **Time / Address AVPs** (Event-Timestamp, SIP-Request-Timestamp, Host-IP-Address, ...): give a Unix
+  epoch (seconds) for Time and IPv4/IPv6 text for Address; they are converted to the wire formats
+  (NTP seconds / family-prefixed) and decoded back to epoch / text. An unparsable value fails with
+  `LOCAL_MISSING_AVP` naming the AVP. Unset *or empty* variables count as missing.
+- **Experimental-Result answers:** `answer-result` and `diameter answer id=<N> result=` accept
+  `exp:<vendor>:<code>` (e.g. `exp:10415:5001`), answering with a grouped Experimental-Result
+  instead of a Result-Code. Answers carry no other AVPs.
+- **Commands with `<avp>` children are outbound templates**; only commands without children are
+  answered as a server. Commands with `answer-timeout-ms` are answered from a worker thread, so a
+  slow `diameter answer` never blocks freeDiameter's dispatch thread.
+- **`diameter status`** also lists each peer and its connection state.
+- **API separator:** `diameter ^^| request|app=Sh|command=PUR|avp:user_data=<a b/>` — a leading
+  `^^<char>` picks the separator, so `avp:` values may contain spaces. ESL output replaces CR/LF in
+  peer values with spaces. Timeouts are capped at 60 s.
+- `diameter reload` adding a *new* application logs a warning: already-connected peers only learn it
+  at the next capabilities exchange, so reconnect them (or restart FreeSWITCH). Unloading and
+  loading the module again in one process is refused (freeDiameter can't re-initialise); restart FreeSWITCH.

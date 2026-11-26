@@ -261,6 +261,7 @@ dm_config_t *dm_config_load(void)
 			const char *val = switch_xml_attr_soft(param, "value");
 			if (!strcasecmp(name, "sanitize-crlf")) c->sanitize_crlf = switch_true(val);
 			else if (!strcasecmp(name, "log-avp-values")) c->log_avp_values = switch_true(val);
+			else if (!strcasecmp(name, "fail-fast")) c->fail_fast = switch_true(val);
 			else if (!strcasecmp(name, "default-timeout-ms")) {
 					if (cfg_u32(val, &c->default_timeout_ms) || !c->default_timeout_ms) {
 						switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
@@ -372,6 +373,7 @@ dm_config_t *dm_config_load(void)
 				{
 					const char *ar = switch_xml_attr(cx, "answer-result");
 					if (!zstr(ar)) cmd->answer_result = strdup(ar);
+				}
 				{
 					const char *at = switch_xml_attr(cx, "answer-timeout-ms");
 					if (at && (cfg_u32(at, &cmd->answer_timeout_ms) || cmd->answer_timeout_ms > 10000)) {
@@ -379,7 +381,6 @@ dm_config_t *dm_config_load(void)
 										  "diameter: command %s: answer-timeout-ms '%s' must be 0..10000\n", cname, at);
 						goto fail;
 					}
-				}
 				}
 				if (bootstrap_command(app, cmd) != 0) {
 					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,

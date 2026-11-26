@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE   /* dladdr */
+#endif
 #include <switch.h>
 #include <freeDiameter/freeDiameter-host.h>
 #include <freeDiameter/libfdcore.h>
@@ -99,6 +102,20 @@ static void set_avp_var(switch_channel_t *channel, const char *name, const char 
 	}
 }
 
+/* 1 if at least one peer is in OPEN state */
+static int any_peer_open(void)
+{
+	struct fd_list *l;
+	int open = 0;
+
+	pthread_rwlock_rdlock(&fd_g_peers_rw);
+	for (l = fd_g_peers.next; l != &fd_g_peers && !open; l = l->next) {
+		open = fd_peer_get_state((struct peer_hdr *)l) == STATE_OPEN;
+	}
+	pthread_rwlock_unlock(&fd_g_peers_rw);
+	return open;
+}
+
 /* Encodes and sends one request for a channel. faf: results only via the diameter::answer event. */
 static void do_request(switch_core_session_t *session, const char *app_name, const char *cmd_name,
 					   uint32_t timeout, int faf)
@@ -124,6 +141,11 @@ static void do_request(switch_core_session_t *session, const char *app_name, con
 	if (!timeout) timeout = globals.cfg->default_timeout_ms;
 	if (timeout > DM_MAX_TIMEOUT_MS) timeout = DM_MAX_TIMEOUT_MS;
 	sanitize = globals.cfg->sanitize_crlf;
+	if (globals.cfg->fail_fast && !any_peer_open()) {
+		switch_thread_rwlock_unlock(globals.cfg_rwlock);
+		local_error(channel, "NO_PEER", "no Diameter peer in OPEN state");
+		return;
+	}
 
 	if (dm_codec_encode(globals.cfg, app, cmd, channel, NULL, &m, &err) != SWITCH_STATUS_SUCCESS) {
 		switch_thread_rwlock_unlock(globals.cfg_rwlock);
@@ -652,6 +674,11 @@ SWITCH_STANDARD_API(diameter_api_function)
 		}
 		if (!timeout) timeout = globals.cfg->default_timeout_ms;
 		if (timeout > DM_MAX_TIMEOUT_MS) timeout = DM_MAX_TIMEOUT_MS;
+		if (globals.cfg->fail_fast && !any_peer_open()) {
+			switch_thread_rwlock_unlock(globals.cfg_rwlock);
+			stream->write_function(stream, "-ERR NO_PEER no Diameter peer in OPEN state\n");
+			goto req_done;
+		}
 		if (dm_codec_encode(globals.cfg, app, dcmd, channel, overrides, &m, &err) != SWITCH_STATUS_SUCCESS) {
 			switch_thread_rwlock_unlock(globals.cfg_rwlock);
 			stream->write_function(stream, "-ERR %s %s\n",
@@ -706,6 +733,18 @@ done:
 	return SWITCH_STATUS_SUCCESS;
 }
 
+/* re-dlopen the shared object containing addr as RTLD_GLOBAL */
+static void *dm_promote_global(void *addr)
+{
+	Dl_info info;
+	return (dladdr(addr, &info) && info.dli_fname) ? dlopen(info.dli_fname, RTLD_NOW | RTLD_GLOBAL) : NULL;
+}
+
+/* freeDiameter's core keeps process-global state and cannot be initialised again after
+ * fd_core_shutdown(), so a module unload followed by a load must not be attempted.
+ * FreeSWITCH dlcloses the module on unload, so the marker lives in the process environment. */
+#define DM_SHUTDOWN_ENV "MOD_DIAMETER_CORE_SHUT_DOWN"
+
 SWITCH_MODULE_LOAD_FUNCTION(mod_diameter_load)
 {
 	char *fdconf;
@@ -713,6 +752,11 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_diameter_load)
 	switch_api_interface_t *api_interface;
 
 	*module_interface = switch_loadable_module_create_module_interface(pool, modname);
+	if (getenv(DM_SHUTDOWN_ENV)) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+						  "diameter: freeDiameter cannot be re-initialised after unload; restart FreeSWITCH\n");
+		return SWITCH_STATUS_GENERR;
+	}
 	memset(&globals, 0, sizeof(globals));
 
 	if (!(fdconf = dm_fdconf_path(pool))) {
@@ -724,8 +768,8 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_diameter_load)
 	 * that resolve their fd_* symbols against the process-wide global scope, so
 	 * without this they fail to dlopen with EINVAL. Re-dlopen with RTLD_GLOBAL to
 	 * promote the already-loaded libs into that scope before touching fd_core. */
-	if (!dlopen("libfdproto.so.6", RTLD_NOW | RTLD_GLOBAL) ||
-		!dlopen("libfdcore.so.6", RTLD_NOW | RTLD_GLOBAL)) {
+	/* resolve the libs' real paths from the symbols we linked against (no hard-coded SONAME) */
+	if (!dm_promote_global((void *)fd_msg_new) || !dm_promote_global((void *)fd_core_initialize)) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
 						  "diameter: cannot promote libfd* to global scope (%s); dictionary extensions may fail to load\n", dlerror());
 	}
@@ -784,6 +828,7 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_diameter_shutdown)
 		while (async_inflight) switch_yield(100000);   /* workers send their answers while the core is still up */
 		fd_core_shutdown();
 		fd_core_wait_shutdown_complete();
+		setenv(DM_SHUTDOWN_ENV, "1", 1);
 	}
 	dm_config_free(globals.cfg);
 	globals.cfg = NULL;

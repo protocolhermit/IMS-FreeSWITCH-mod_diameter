@@ -122,7 +122,7 @@ static switch_status_t encode_one(dm_avp_tmpl_t *t, msg_or_avp *parent,
 		uint64_t uv = 0;
 		int bad = 0;
 
-		if (!v) {
+		if (zstr(v)) {          /* unset or empty: counts as missing */
 			if (t->mandatory && enforce) {
 				*err = strdup(t->name);
 				return SWITCH_STATUS_FALSE;
@@ -384,7 +384,8 @@ static void walk_avps(msg_or_avp *parent, const char *prefix, switch_event_t *ev
 						char *hex = malloc(binlen * 2 + 1), hname[520];
 						if (hex) {
 							size_t k;
-							for (k = 0; k < binlen; k++) snprintf(hex + k * 2, 3, "%02x", bin[k]);
+							for (k = 0; k < binlen; k++) { hex[k * 2] = "0123456789abcdef"[bin[k] >> 4]; hex[k * 2 + 1] = "0123456789abcdef"[bin[k] & 15]; }
+							hex[binlen * 2] = '\0';
 							snprintf(hname, sizeof(hname), "AVP-%s-hex", fn);
 							switch_event_add_header_string(ev, SWITCH_STACK_BOTTOM, hname, hex);
 							free(hex);

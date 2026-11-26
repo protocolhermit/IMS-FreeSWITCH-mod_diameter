@@ -2,6 +2,7 @@
 
 Usage: test_peer.py [normal|silent|error|pnr|bigdata|binary|ro_once|inbound]
 """
+import datetime
 import logging
 import signal
 import sys
@@ -16,6 +17,7 @@ from diameter.message.avp.grouped import (
 from diameter.message.commands.push_notification import PushNotificationRequest
 from diameter.message.commands.profile_update import ProfileUpdateRequest
 from diameter.message.commands.subscribe_notifications import SubscribeNotificationsRequest
+from diameter.message.avp import Avp
 from diameter.node import Node
 from diameter.node.application import SimpleThreadingApplication
 
@@ -66,10 +68,26 @@ def handle_rf(app, message):
         raise
 
 
+def _payload(avp):
+    raw = avp.as_bytes()
+    return raw[8:int.from_bytes(raw[1:4], "big")]      # no Vendor-Id: 8-byte header
+
+
+def report_time_address(message):
+    """Wire-level check: Event-Timestamp is 4-byte NTP seconds, Host-IP-Address is family + addr."""
+    for a in message.avps:
+        if a.code == 55:
+            p = _payload(a)
+            print(f"Ro Event-Timestamp len={len(p)} epoch={int.from_bytes(p, 'big') - 2208988800}", flush=True)
+        elif a.code == 257:
+            print(f"Ro Host-IP-Address {_payload(a).hex()}", flush=True)
+
+
 def handle_ro(app, message):
     global RO_COUNT
     RO_COUNT += 1
     print("Ro request received", flush=True)
+    report_time_address(message)
     print(f"Ro Subscription-Id count {sum(1 for a in message.avps if a.code == 443)}", flush=True)
     if MODE == "ro_once" and RO_COUNT > 1:
         return None                          # first CCR answered, later ones time out
@@ -84,6 +102,8 @@ def handle_ro(app, message):
             granted_service_unit=GrantedServiceUnit(cc_time=30),
             result_code=E_RESULT_CODE_DIAMETER_SUCCESS),
     ]
+    answer.append_avp(Avp.new(55, value=datetime.datetime.fromtimestamp(1767225600)))
+    answer.append_avp(Avp.new(257, value="198.51.100.9"))
     return answer
 
 
@@ -134,6 +154,9 @@ def send_inbound():
         try:
             ans = sh_app.send_request(req, timeout=10)
             print(f"{name} answer result {ans.result_code}", flush=True)
+            for av in ans.avps:
+                if av.code == 297:               # Experimental-Result: last child is Experimental-Result-Code
+                    print(f"{name} experimental-result code {int.from_bytes(av.as_bytes()[-4:], 'big')}", flush=True)
         except Exception as exc:
             print(f"{name} failed: {exc}", flush=True)
 

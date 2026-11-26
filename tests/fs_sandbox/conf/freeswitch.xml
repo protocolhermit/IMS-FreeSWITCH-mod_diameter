@@ -72,6 +72,8 @@
               <avp name="Subscription-Id-Type" source="const" value="0"/>
               <avp name="Subscription-Id-Data" source="var" value="caller_id_number"/>
             </avp>
+            <avp name="Event-Timestamp" source="var" value="event_ts"/>
+            <avp name="Host-IP-Address" source="var" value="host_ip"/>
             <avp name="Multiple-Services-Credit-Control">
               <avp name="Requested-Service-Unit">
                 <avp name="CC-Time" source="var" value="cc_requested_time"/>
@@ -111,6 +113,27 @@
           <action application="set" data="cc_requested_time=30"/>
           <action application="diameter_on_hangup" data="app=Ro command=CCR set:cc_request_type=3 set:cc_request_number=2"/>
           <action application="park"/>
+        </condition>
+      </extension>
+      <extension name="ro_time_addr">
+        <condition field="destination_number" expression="^9031$">
+          <action application="answer"/>
+          <action application="set" data="cc_request_type=1"/>
+          <action application="set" data="cc_request_number=0"/>
+          <action application="set" data="event_ts=1767225600"/>
+          <action application="set" data="host_ip=192.0.2.7"/>
+          <action application="diameter_request" data="app=Ro command=CCR"/>
+          <action application="log" data="NOTICE DM_TEST ext=9031 result=${diameter_result} ts=${diameter_avp_Event-Timestamp} ip=${diameter_avp_Host-IP-Address}"/>
+        </condition>
+      </extension>
+      <extension name="ro_bad_addr">
+        <condition field="destination_number" expression="^9032$">
+          <action application="answer"/>
+          <action application="set" data="cc_request_type=1"/>
+          <action application="set" data="cc_request_number=0"/>
+          <action application="set" data="host_ip=not-an-ip"/>
+          <action application="diameter_request" data="app=Ro command=CCR"/>
+          <action application="log" data="NOTICE DM_TEST ext=9032 result=${diameter_result} detail=${diameter_error_detail}"/>
         </condition>
       </extension>
       <extension name="sh_missing_var">
