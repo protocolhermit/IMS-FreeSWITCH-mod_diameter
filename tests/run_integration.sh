@@ -218,7 +218,30 @@ scenario_api() {
 	stop_fs; stop_peer
 }
 
-ALL="repeat binary answer_script bad_config sh_ok sh_bigdata missing_avp faf ro_ok timeout error_code peer_down pnr api stale_vars rf_acct inbound input_validation"
+scenario_hangup() {
+	start_peer normal; start_fs
+	call 9030 2
+	expect_log "diameter: Ro CCR -> OK" "diameter_on_hangup sent the queued CCR at hangup"
+	stop_fs; stop_peer
+}
+
+scenario_api2() {
+	start_peer normal; start_fs
+	$FS_CLI -x "diameter status" > /tmp/dm_fs/status.txt 2>&1
+	grep -q "^peer .*: STATE_OPEN" /tmp/dm_fs/status.txt \
+		&& { PASS=$((PASS+1)); echo "PASS: status lists peer state"; } \
+		|| { FAIL=$((FAIL+1)); echo "FAIL: status peer state (got: $(tail -2 /tmp/dm_fs/status.txt))"; }
+	# custom separator: avp value containing a space
+	$FS_CLI -x "diameter ^^| request|app=Sh|command=UDR|avp:sip_to_uri=sip:bob smith@ims.test" 2>&1 | grep -q "^+OK OK" \
+		&& { PASS=$((PASS+1)); echo "PASS: ^^ separator allows spaces in avp values"; } \
+		|| { FAIL=$((FAIL+1)); echo "FAIL: ^^ separator request"; }
+	$FS_CLI -x "diameter request app=Sh command=UDR timeout=999999999 avp:sip_to_uri=sip:bob@ims.test" 2>&1 | grep -q "^+OK OK" \
+		&& { PASS=$((PASS+1)); echo "PASS: huge timeout is capped, request still works"; } \
+		|| { FAIL=$((FAIL+1)); echo "FAIL: huge timeout"; }
+	stop_fs; stop_peer
+}
+
+ALL="repeat binary answer_script bad_config sh_ok sh_bigdata missing_avp faf ro_ok timeout error_code peer_down pnr api stale_vars rf_acct inbound input_validation hangup api2"
 for s in ${*:-$ALL}; do "scenario_$s"; done
 echo "== $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

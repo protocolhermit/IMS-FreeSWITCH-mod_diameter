@@ -103,6 +103,16 @@
           <action application="log" data="NOTICE DM_TEST ext=9002 result=${diameter_result} code=${diameter_result_code} cctime=${diameter_avp_Multiple-Services-Credit-Control_Granted-Service-Unit_CC-Time}"/>
         </condition>
       </extension>
+      <extension name="ro_hangup">
+        <condition field="destination_number" expression="^9030$">
+          <action application="answer"/>
+          <action application="set" data="cc_request_type=1"/>
+          <action application="set" data="cc_request_number=1"/>
+          <action application="set" data="cc_requested_time=30"/>
+          <action application="diameter_on_hangup" data="app=Ro command=CCR set:cc_request_type=3 set:cc_request_number=2"/>
+          <action application="park"/>
+        </condition>
+      </extension>
       <extension name="sh_missing_var">
         <condition field="destination_number" expression="^9003$">
           <action application="answer"/>

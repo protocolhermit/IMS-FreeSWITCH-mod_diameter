@@ -43,6 +43,8 @@ static char *dm_fdconf_path(switch_memory_pool_t *pool)
 	return path;
 }
 
+#define DM_MAX_TIMEOUT_MS 60000   /* a request holds the channel thread; don't let a typo park it for days */
+
 static void parse_kv(char *str, const char **app, const char **cmd, uint32_t *timeout, int *faf)
 {
 	char *argv[8] = { 0 };
@@ -97,25 +99,18 @@ static void set_avp_var(switch_channel_t *channel, const char *name, const char 
 	}
 }
 
-SWITCH_STANDARD_APP(diameter_request_function)
+/* Encodes and sends one request for a channel. faf: results only via the diameter::answer event. */
+static void do_request(switch_core_session_t *session, const char *app_name, const char *cmd_name,
+					   uint32_t timeout, int faf)
 {
 	switch_channel_t *channel = switch_core_session_get_channel(session);
-	char *mydata;
-	const char *app_name = NULL, *cmd_name = NULL;
-	uint32_t timeout = 0;
-	int faf = 0, sanitize;
 	dm_application_t *app;
 	dm_command_t *cmd;
 	struct msg *m = NULL;
 	char *err = NULL;
 	dm_transaction_t *tx;
+	int sanitize;
 
-	if (zstr(data)) {
-		local_error(channel, "LOCAL_BAD_REQUEST", "usage: app=<name> command=<name>");
-		return;
-	}
-	mydata = switch_core_session_strdup(session, data);
-	parse_kv(mydata, &app_name, &cmd_name, &timeout, &faf);
 	if (!faf) clear_results(channel);
 
 	switch_thread_rwlock_rdlock(globals.cfg_rwlock);
@@ -127,6 +122,7 @@ SWITCH_STANDARD_APP(diameter_request_function)
 		return;
 	}
 	if (!timeout) timeout = globals.cfg->default_timeout_ms;
+	if (timeout > DM_MAX_TIMEOUT_MS) timeout = DM_MAX_TIMEOUT_MS;
 	sanitize = globals.cfg->sanitize_crlf;
 
 	if (dm_codec_encode(globals.cfg, app, cmd, channel, NULL, &m, &err) != SWITCH_STATUS_SUCCESS) {
@@ -138,18 +134,15 @@ SWITCH_STANDARD_APP(diameter_request_function)
 	tx = dm_tx_send(&m, timeout, faf, switch_core_session_get_uuid(session), app->name, cmd->name);
 	switch_thread_rwlock_unlock(globals.cfg_rwlock);   /* templates not needed past encode */
 
-	if (faf) {                                         /* results only via diameter::answer event */
+	if (faf) {
 		if (!tx) local_error(channel, "SEND_FAILED", NULL);
 		return;
 	}
 
 	dm_tx_wait(tx, timeout);
-switch_channel_set_variable(channel, "diameter_result", dm_tx_result(tx));
-{
+	switch_channel_set_variable(channel, "diameter_result", dm_tx_result(tx));
 	/* default class when there is no Result-Code: no answer (TIMEOUT/SEND_FAILED) vs odd answer */
-	const char *cls = strcmp(dm_tx_result(tx), "OK") ? "NO_ANSWER" : "UNKNOWN";
-	switch_channel_set_variable(channel, "diameter_result_class", cls);
-}
+	switch_channel_set_variable(channel, "diameter_result_class", strcmp(dm_tx_result(tx), "OK") ? "NO_ANSWER" : "UNKNOWN");
 	if (dm_tx_decoded(tx)) {
 		switch_event_header_t *h;
 		const char *rc = switch_event_get_header(dm_tx_decoded(tx), "DM-Result-Code");
@@ -168,6 +161,81 @@ switch_channel_set_variable(channel, "diameter_result", dm_tx_result(tx));
 		}
 	}
 	dm_tx_unref(tx);
+}
+
+SWITCH_STANDARD_APP(diameter_request_function)
+{
+	switch_channel_t *channel = switch_core_session_get_channel(session);
+	const char *app_name = NULL, *cmd_name = NULL;
+	uint32_t timeout = 0;
+	int faf = 0;
+	char *mydata;
+
+	if (zstr(data)) {
+		clear_results(channel);   /* don't leave the previous request's results next to this error */
+		local_error(channel, "LOCAL_BAD_REQUEST", "usage: app=<name> command=<name>");
+		return;
+	}
+	mydata = switch_core_session_strdup(session, data);
+	parse_kv(mydata, &app_name, &cmd_name, &timeout, &faf);
+	do_request(session, app_name, cmd_name, timeout, faf);
+}
+
+/* diameter_on_hangup app=<A> command=<C> [timeout=<ms>] [set:<var>=<val> ...]
+ * Queues a fire-and-forget request to be sent when the channel hangs up, however it ends
+ * (e.g. Ro CCR-Terminate / Rf ACR-Stop). set: tokens are applied just before sending so the
+ * template can switch e.g. cc_request_type. Several calls queue several requests. */
+#define DM_HANGUP_VAR "diameter_hangup_reqs"
+
+static switch_status_t dm_on_hangup(switch_core_session_t *session)
+{
+	switch_channel_t *channel = switch_core_session_get_channel(session);
+	const char *q = switch_channel_get_variable(channel, DM_HANGUP_VAR);
+	char *buf, *reqs[16] = { 0 };
+	int n, i;
+
+	if (zstr(q) || !(buf = strdup(q))) return SWITCH_STATUS_SUCCESS;
+	n = switch_separate_string(buf, '|', reqs, 16);
+	for (i = 0; i < n; i++) {
+		char *argv[16] = { 0 }, *eq;
+		const char *app_name = NULL, *cmd_name = NULL;
+		uint32_t timeout = 0;
+		int faf = 1, j, argc = switch_separate_string(reqs[i], ' ', argv, 16);
+
+		for (j = 0; j < argc; j++) {
+			if (!strncasecmp(argv[j], "set:", 4) && (eq = strchr(argv[j], '='))) {
+				*eq++ = '\0';
+				switch_channel_set_variable(channel, argv[j] + 4, eq);
+			}
+		}
+		for (j = 0; j < argc; j++) {
+			if (!strncasecmp(argv[j], "set:", 4)) continue;
+			if ((eq = strchr(argv[j], '='))) {            /* set: tokens were already split above */
+				*eq++ = '\0';
+				if (!strcasecmp(argv[j], "app")) app_name = eq;
+				else if (!strcasecmp(argv[j], "command")) cmd_name = eq;
+				else if (!strcasecmp(argv[j], "timeout")) timeout = (uint32_t)strtoul(eq, NULL, 10);
+			}
+		}
+		do_request(session, app_name, cmd_name, timeout, faf);
+	}
+	free(buf);
+	return SWITCH_STATUS_SUCCESS;
+}
+
+static const switch_state_handler_table_t dm_hangup_handler = { .on_hangup = dm_on_hangup };
+
+SWITCH_STANDARD_APP(diameter_on_hangup_function)
+{
+	switch_channel_t *channel = switch_core_session_get_channel(session);
+	const char *old = switch_channel_get_variable(channel, DM_HANGUP_VAR);
+
+	if (zstr(data) || strchr(data, '|')) {
+		local_error(channel, "LOCAL_BAD_REQUEST", "usage: app=<name> command=<name> [set:<var>=<val>]");
+		return;
+	}
+	if (zstr(old)) switch_channel_add_state_handler(channel, &dm_hangup_handler);
+	switch_channel_set_variable_printf(channel, DM_HANGUP_VAR, "%s%s%s", zstr(old) ? "" : old, zstr(old) ? "" : "|", data);
 }
 
 /* Inbound requests whose command has answer-timeout-ms wait here for
@@ -246,12 +314,58 @@ static int pending_answer(uint64_t id, const char *result)
 }
 
 /* Turns *msg (a request) into its answer carrying `result`. 0 ok; on failure *msg is freed/NULL. */
+static int add_u32(msg_or_avp *parent, const char *name, uint32_t v)
+{
+	struct dict_object *d = NULL;
+	struct avp *a = NULL;
+	union avp_value val;
+
+	memset(&val, 0, sizeof(val));
+	val.u32 = v;
+	if (fd_dict_search(fd_g_config->cnf_dict, DICT_AVP, AVP_BY_NAME, (void *)name, &d, ENOENT) ||
+		fd_msg_avp_new(d, 0, &a)) return -1;
+	if (fd_msg_avp_setvalue(a, &val) || fd_msg_avp_add(parent, MSG_BRW_LAST_CHILD, a)) {
+		fd_msg_free(a);
+		return -1;
+	}
+	return 0;
+}
+
+/* "exp:<vendor>:<code>" (e.g. exp:10415:5001): answer with a grouped Experimental-Result
+ * instead of a Result-Code. 0 ok, -1 bad syntax/stack error. */
+static int set_experimental_result(struct msg *ans, const char *spec)
+{
+	uint64_t vendor, code;
+	char *colon, buf[64];
+	struct dict_object *d = NULL;
+	struct avp *er = NULL;
+
+	snprintf(buf, sizeof(buf), "%s", spec + 4);
+	if (!(colon = strchr(buf, ':'))) return -1;
+	*colon++ = '\0';
+	if (dm_parse_u64(buf, &vendor, UINT32_MAX) || dm_parse_u64(colon, &code, UINT32_MAX)) return -1;
+	if (fd_dict_search(fd_g_config->cnf_dict, DICT_AVP, AVP_BY_NAME, "Experimental-Result", &d, ENOENT) ||
+		fd_msg_avp_new(d, 0, &er)) return -1;
+	if (add_u32(er, "Vendor-Id", (uint32_t)vendor) || add_u32(er, "Experimental-Result-Code", (uint32_t)code) ||
+		fd_msg_avp_add(ans, MSG_BRW_LAST_CHILD, er)) {
+		fd_msg_free(er);
+		return -1;
+	}
+	return 0;
+}
+
 static int dm_make_answer(struct msg **msg, const char *result)
 {
 	if (fd_msg_new_answer_from_req(fd_g_config->cnf_dict, msg, 0) != 0) {
 		fd_msg_free(*msg);
 		*msg = NULL;
 		return -1;
+	}
+	if (!strncasecmp(result, "exp:", 4)) {
+		if (set_experimental_result(*msg, result) == 0) return 0;
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "diameter: bad answer-result '%s' (want exp:<vendor>:<code>), using DIAMETER_UNABLE_TO_COMPLY\n", result);
+		result = "DIAMETER_UNABLE_TO_COMPLY";
 	}
 	if (fd_msg_rescode_set(*msg, (char *)result, NULL, NULL, 1) != 0) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
@@ -430,7 +544,13 @@ SWITCH_STANDARD_API(diameter_api_function)
 		return SWITCH_STATUS_SUCCESS;
 	}
 	mydata = strdup(cmd);
-	argc = switch_separate_string(mydata, ' ', argv, (sizeof(argv) / sizeof(argv[0])));
+	{
+		/* FreeSWITCH idiom: "^^<c>" first picks <c> as the separator, so avp: values may hold spaces:
+		 *   diameter ^^| request|app=Sh|command=PUR|avp:user_data=<a b/> */
+		char delim = ' ', *args = mydata;
+		if (!strncmp(mydata, "^^", 2) && mydata[2]) { delim = mydata[2]; args = mydata + 3; }
+		argc = switch_separate_string(args, delim, argv, (sizeof(argv) / sizeof(argv[0])));
+	}
 	if (argc == (int)(sizeof(argv) / sizeof(argv[0]))) {
 		stream->write_function(stream, "-ERR too many arguments (max %d)\n", (int)(sizeof(argv) / sizeof(argv[0])) - 1);
 		goto done;
@@ -454,6 +574,15 @@ SWITCH_STANDARD_API(diameter_api_function)
 			stream->write_function(stream, "\n");
 		}
 		switch_thread_rwlock_unlock(globals.cfg_rwlock);
+		{
+			struct fd_list *l;
+			pthread_rwlock_rdlock(&fd_g_peers_rw);
+			for (l = fd_g_peers.next; l != &fd_g_peers; l = l->next) {
+				struct peer_hdr *ph = (struct peer_hdr *)l;
+				stream->write_function(stream, "peer %s: %s\n", ph->info.pi_diamid, STATE_STR(fd_peer_get_state(ph)));
+			}
+			pthread_rwlock_unlock(&fd_g_peers_rw);
+		}
 	} else if (!strcasecmp(argv[0], "reload")) {
 		dm_config_t *ncfg = NULL, *old;
 		switch_thread_rwlock_wrlock(globals.cfg_rwlock);
@@ -464,6 +593,15 @@ SWITCH_STANDARD_API(diameter_api_function)
 			goto done;
 		}
 		old = globals.cfg;
+		{
+			dm_application_t *na, *oa;
+			for (na = ncfg->apps; na; na = na->next) {
+				for (oa = old ? old->apps : NULL; oa; oa = oa->next) if (oa->id == na->id) break;
+				if (!oa) switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+					"diameter: reload added application %s (id %u); already-connected peers learn it only at the next "
+					"capabilities exchange, so reconnect the peers (or restart FreeSWITCH) before using it\n", na->name, na->id);
+			}
+		}
 		globals.cfg = ncfg;
 		dm_log_avp_values = ncfg->log_avp_values;
 		dm_server_register(ncfg);       /* only adds handlers for app ids not yet registered */
@@ -513,6 +651,7 @@ SWITCH_STANDARD_API(diameter_api_function)
 			goto req_done;
 		}
 		if (!timeout) timeout = globals.cfg->default_timeout_ms;
+		if (timeout > DM_MAX_TIMEOUT_MS) timeout = DM_MAX_TIMEOUT_MS;
 		if (dm_codec_encode(globals.cfg, app, dcmd, channel, overrides, &m, &err) != SWITCH_STATUS_SUCCESS) {
 			switch_thread_rwlock_unlock(globals.cfg_rwlock);
 			stream->write_function(stream, "-ERR %s %s\n",
@@ -528,7 +667,11 @@ SWITCH_STANDARD_API(diameter_api_function)
 		if (dm_tx_decoded(tx)) {
 			switch_event_header_t *h;
 			for (h = dm_tx_decoded(tx)->headers; h; h = h->next) {
-				stream->write_function(stream, "\n%s: %s", h->name, h->value);
+				/* peer-supplied: a newline would forge extra response lines */
+			char *v = strdup(h->value ? h->value : ""), *c;
+			for (c = v; v && *c; c++) if (*c == '\r' || *c == '\n') *c = ' ';
+			stream->write_function(stream, "\n%s: %s", h->name, v ? v : "");
+			free(v);
 			}
 		}
 		stream->write_function(stream, "\n");
@@ -621,6 +764,10 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_diameter_load)
 				   "Send a Diameter request built from diameter.conf templates and channel variables",
 				   diameter_request_function,
 				   "app=<name> command=<name> [timeout=<ms>] [fire-and-forget=true]", SAF_SUPPORT_NOMEDIA);
+	SWITCH_ADD_APP(app_interface, "diameter_on_hangup", "Send a Diameter request at hangup",
+				   "Queue a fire-and-forget Diameter request (e.g. CCR-T / ACR-Stop) to be sent when the channel hangs up",
+				   diameter_on_hangup_function,
+				   "app=<name> command=<name> [timeout=<ms>] [set:<var>=<val> ...]", SAF_SUPPORT_NOMEDIA);
 	SWITCH_ADD_API(api_interface, "diameter", "Diameter API",
 				   diameter_api_function, "status|reload|request app=<A> command=<C> [uuid=<u>] [avp:<var>=<val>]");
 
