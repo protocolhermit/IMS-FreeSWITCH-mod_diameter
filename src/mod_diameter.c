@@ -376,7 +376,7 @@ static int set_experimental_result(struct msg *ans, const char *spec)
 	return 0;
 }
 
-static int dm_make_answer(struct msg **msg, const char *result)
+static int make_answer(struct msg **msg, const char *result)
 {
 	if (fd_msg_new_answer_from_req(fd_g_config->cnf_dict, msg, 0) != 0) {
 		fd_msg_free(*msg);
@@ -397,8 +397,20 @@ static int dm_make_answer(struct msg **msg, const char *result)
 	return 0;
 }
 
+/* Takes ownership of extra (cloned <answer> AVP template, may be NULL): adds its const AVPs. */
+static int dm_make_answer(struct msg **msg, const char *result, dm_avp_tmpl_t *extra)
+{
+	int rc = make_answer(msg, result);
+	if (rc == 0 && extra && dm_codec_encode_avps(extra, *msg) != SWITCH_STATUS_SUCCESS) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "diameter: cannot add <answer> AVPs\n");
+	}
+	dm_avp_list_free(extra);
+	return rc;
+}
+
 typedef struct {
 	struct msg *req;
+	dm_avp_tmpl_t *extra;
 	dm_pending_t *pend;
 	uint32_t wait_ms;
 	char result[64];
@@ -412,7 +424,7 @@ static void *dm_answer_worker(void *arg)
 	struct msg *m = w->req;
 
 	pending_wait_free(w->pend, w->wait_ms, w->result, sizeof(w->result));   /* keeps default on timeout */
-	if (dm_make_answer(&m, w->result) == 0 && fd_msg_send(&m, NULL, NULL) != 0) {
+	if (dm_make_answer(&m, w->result, w->extra) == 0 && fd_msg_send(&m, NULL, NULL) != 0) {
 		fd_msg_free(m);
 	}
 	free(w);
@@ -421,13 +433,13 @@ static void *dm_answer_worker(void *arg)
 }
 
 /* Takes ownership of *msg on success (sets it NULL). */
-static int dm_answer_async(struct msg **msg, dm_pending_t *pend, uint32_t wait_ms, const char *result)
+static int dm_answer_async(struct msg **msg, dm_pending_t *pend, uint32_t wait_ms, const char *result, dm_avp_tmpl_t *extra)
 {
 	pthread_t th;
 	dm_async_t *w = calloc(1, sizeof(*w));
 
 	if (!w) return -1;
-	w->req = *msg; w->pend = pend; w->wait_ms = wait_ms;
+	w->req = *msg; w->extra = extra; w->pend = pend; w->wait_ms = wait_ms;
 	snprintf(w->result, sizeof(w->result), "%s", result);
 	__sync_fetch_and_add(&async_inflight, 1);
 	if (pthread_create(&th, NULL, dm_answer_worker, w) != 0) {
@@ -457,6 +469,7 @@ static int dm_server_cb(struct msg **msg, struct avp *avp, struct session *sess,
 	uint32_t wait_ms = 0;
 	int configured = 0;
 	dm_pending_t *pend = NULL;
+	dm_avp_tmpl_t *extra = NULL;
 
 	(void)avp; (void)sess; (void)opaque;
 	if (fd_msg_hdr(*msg, &hdr) != 0 || !hdr || !(hdr->msg_flags & CMD_FLAG_REQUEST)) {   /* only answer requests */
@@ -472,6 +485,7 @@ static int dm_server_cb(struct msg **msg, struct avp *avp, struct session *sess,
 			configured = 1;
 			snprintf(result, sizeof(result), "%s", c->answer_result ? c->answer_result : "DIAMETER_SUCCESS");
 			wait_ms = c->answer_timeout_ms;
+			extra = dm_avp_list_clone(c->answer_avps);   /* config may be reloaded before we answer */
 			break;
 		}
 		break;
@@ -499,7 +513,7 @@ static int dm_server_cb(struct msg **msg, struct avp *avp, struct session *sess,
 		if (pend) {
 			/* don't park a freeDiameter dispatch thread (they also deliver answers to our own
 			 * requests): hand the request to a worker, which sends the answer itself */
-			if (dm_answer_async(msg, pend, wait_ms, result) == 0) {
+			if (dm_answer_async(msg, pend, wait_ms, result, extra) == 0) {
 				*act = DISP_ACT_CONT;   /* *msg == NULL: handled, worker answers */
 				return 0;
 			}
@@ -507,7 +521,7 @@ static int dm_server_cb(struct msg **msg, struct avp *avp, struct session *sess,
 		}
 	}
 
-	if (dm_make_answer(msg, result) != 0) {
+	if (dm_make_answer(msg, result, extra) != 0) {
 		*act = DISP_ACT_CONT;
 		return 0;
 	}

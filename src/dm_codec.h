@@ -17,6 +17,9 @@ switch_status_t dm_codec_encode(dm_config_t *cfg, dm_application_t *app, dm_comm
 								switch_channel_t *channel, switch_event_t *overrides,
 								struct msg **out, char **err_detail);
 
+/* Adds the AVPs of a const-only template list (no channel/variables) to parent. */
+switch_status_t dm_codec_encode_avps(dm_avp_tmpl_t *list, msg_or_avp *parent);
+
 /* Flattens every AVP of msg into ev as headers named "AVP-<Name>",
  * nested as "AVP-<Parent>_<Child>", repeats suffixed "_2", "_3", ... */
 switch_status_t dm_codec_decode(struct msg *m, switch_event_t *ev);

@@ -276,7 +276,19 @@ scenario_fail_fast() {
 	stop_fs
 }
 
-ALL="repeat binary answer_script bad_config sh_ok sh_bigdata missing_avp faf ro_ok timeout error_code peer_down pnr api stale_vars rf_acct inbound input_validation hangup api2 time_addr exp_answer fail_fast"
+scenario_answer_avps() {
+	start_peer pnr; start_fs
+	sleep 9
+	expect_peer "PNA answer avp codes .*\\b278\\b" "sync inbound answer carries <answer> Origin-State-Id"
+	stop_fs; stop_peer
+	start_peer inbound; start_fs        # nobody calls `diameter answer`: worker answers after the timeout
+	sleep 13
+	expect_peer "PUR answer avp codes .*\\b278\\b" "async (answer-timeout-ms) answer carries <answer> AVPs"
+	stop_fs; stop_peer
+	bad_conf 's|<avp name="Origin-State-Id" source="const" value="42"/>|<avp name="Origin-State-Id" source="var" value="x"/>|' "must be valid and source=" "var in <answer> rejected"
+}
+
+ALL="repeat binary answer_script bad_config sh_ok sh_bigdata missing_avp faf ro_ok timeout error_code peer_down pnr api stale_vars rf_acct inbound input_validation hangup api2 time_addr exp_answer fail_fast answer_avps"
 for s in ${*:-$ALL}; do "scenario_$s"; done
 echo "== $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

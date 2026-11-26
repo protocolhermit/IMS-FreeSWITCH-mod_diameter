@@ -137,6 +137,7 @@ def send_pnr():
     try:
         ans = sh_app.send_request(req, timeout=10)
         print(f"PNA result {ans.result_code}", flush=True)
+        print(f"PNA answer avp codes {sorted(a.code for a in ans.avps)}", flush=True)
     except Exception as exc:
         print(f"PNR failed: {exc}", flush=True)
 
@@ -154,6 +155,7 @@ def send_inbound():
         try:
             ans = sh_app.send_request(req, timeout=10)
             print(f"{name} answer result {ans.result_code}", flush=True)
+            print(f"{name} answer avp codes {sorted(a.code for a in ans.avps)}", flush=True)
             for av in ans.avps:
                 if av.code == 297:               # Experimental-Result: last child is Experimental-Result-Code
                     print(f"{name} experimental-result code {int.from_bytes(av.as_bytes()[-4:], 'big')}", flush=True)

@@ -30,6 +30,7 @@ typedef struct dm_command {
 	char *answer_result;            /* result name for inbound requests; NULL = DIAMETER_SUCCESS */
 	uint32_t answer_timeout_ms;     /* >0: wait this long for `diameter answer`, else answer_result */
 	dm_avp_tmpl_t *avps;
+	dm_avp_tmpl_t *answer_avps;     /* <answer> child: extra const AVPs added to the inbound answer */
 	struct dm_command *next;
 } dm_command_t;
 
@@ -63,6 +64,8 @@ typedef struct dm_config {
 } dm_config_t;
 
 int dm_avp_dtype(struct dict_object *avp);
+dm_avp_tmpl_t *dm_avp_list_clone(const dm_avp_tmpl_t *list);   /* deep copy, survives a config reload */
+void dm_avp_list_free(dm_avp_tmpl_t *list);
 dm_config_t *dm_config_load(void);   /* NULL + ERROR log on failure */
 void dm_config_free(dm_config_t *cfg);
 dm_application_t *dm_config_find_app(dm_config_t *cfg, const char *name);

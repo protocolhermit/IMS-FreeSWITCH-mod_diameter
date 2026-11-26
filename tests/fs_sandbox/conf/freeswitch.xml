@@ -54,8 +54,12 @@
             <avp name="Data-Reference" source="var" value="sh_data_ref" repeat="true"/>
             <avp name="Auth-Session-State" source="const" value="1" mandatory="true"/>
           </command>
-          <command code="309" name="PNR"/>
-          <command code="307" name="PUR" answer-result="DIAMETER_UNABLE_TO_COMPLY" answer-timeout-ms="3000"/>
+          <command code="309" name="PNR">
+            <answer><avp name="Origin-State-Id" source="const" value="42"/></answer>
+          </command>
+          <command code="307" name="PUR" answer-result="DIAMETER_UNABLE_TO_COMPLY" answer-timeout-ms="3000">
+            <answer><avp name="Origin-State-Id" source="const" value="43"/></answer>
+          </command>
         </application>
         <application id="3" name="Rf" dest-realm="mmtel.test">
           <command code="271" name="ACR">

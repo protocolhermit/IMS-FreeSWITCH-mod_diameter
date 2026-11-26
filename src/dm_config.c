@@ -116,6 +116,33 @@ static void free_avp_list(dm_avp_tmpl_t *t)
 	}
 }
 
+dm_avp_tmpl_t *dm_avp_list_clone(const dm_avp_tmpl_t *t)
+{
+	dm_avp_tmpl_t *head = NULL, **tail = &head;
+
+	for (; t; t = t->next) {
+		dm_avp_tmpl_t *c = calloc(1, sizeof(*c));
+		switch_assert(c);
+		*c = *t;
+		c->name = t->name ? strdup(t->name) : NULL;
+		c->value = t->value ? strdup(t->value) : NULL;
+		c->children = dm_avp_list_clone(t->children);
+		c->next = NULL;
+		*tail = c;
+		tail = &c->next;
+	}
+	return head;
+}
+
+/* answers are built without a channel: every leaf must be a literal */
+static int all_const(const dm_avp_tmpl_t *t)
+{
+	for (; t; t = t->next) {
+		if (t->children ? !all_const(t->children) : t->source != DM_SRC_CONST) return 0;
+	}
+	return 1;
+}
+
 /* DM_DT_TIME / DM_DT_ADDRESS when the AVP's derived dictionary type is Time / Address */
 int dm_avp_dtype(struct dict_object *avp)
 {
@@ -389,6 +416,17 @@ dm_config_t *dm_config_load(void)
 				}
 				cmd->avps = parse_avp_list(cx, &err);
 				if (err) goto fail;
+				{
+					switch_xml_t ans = switch_xml_child(cx, "answer");
+					if (ans) {
+						cmd->answer_avps = parse_avp_list(ans, &err);
+						if (err || !all_const(cmd->answer_avps)) {
+							switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+											  "diameter: command %s: <answer> AVPs must be valid and source=\"const\"\n", cname);
+							goto fail;
+						}
+					}
+				}
 			}
 			napps++;
 		}
@@ -404,6 +442,8 @@ fail:
 	return NULL;
 }
 
+void dm_avp_list_free(dm_avp_tmpl_t *list) { free_avp_list(list); }
+
 void dm_config_free(dm_config_t *c)
 {
 	dm_application_t *a;
@@ -416,6 +456,7 @@ void dm_config_free(dm_config_t *c)
 		while (m) {
 			dm_command_t *mnext = m->next;
 			free_avp_list(m->avps);
+			free_avp_list(m->answer_avps);
 			switch_safe_free(m->name);
 			switch_safe_free(m->answer_result);
 			free(m);

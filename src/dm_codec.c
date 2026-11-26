@@ -207,6 +207,15 @@ static switch_status_t encode_list(dm_avp_tmpl_t *list, msg_or_avp *parent,
 	return SWITCH_STATUS_SUCCESS;
 }
 
+switch_status_t dm_codec_encode_avps(dm_avp_tmpl_t *list, msg_or_avp *parent)
+{
+	int added = 0, varhits = 0;
+	char *err = NULL;
+	switch_status_t st = encode_list(list, parent, NULL, NULL, "", 0, &added, &varhits, &err);
+	free(err);
+	return st;
+}
+
 switch_status_t dm_codec_encode(dm_config_t *cfg, dm_application_t *app, dm_command_t *cmd,
 								switch_channel_t *channel, switch_event_t *overrides,
 								struct msg **out, char **err_detail)
