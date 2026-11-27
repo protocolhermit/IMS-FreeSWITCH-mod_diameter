@@ -1,8 +1,28 @@
+/*
+ * mod_diameter - Diameter interface module for FreeSWITCH
+ *
+ * Copyright (C) 2026 Protocol Hermit protocolhermit@gmail.com
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
 #include "dm_codec.h"
 #include "dm_num.h"
 #include <inttypes.h>
 #include <errno.h>
 #include <time.h>
+#include <ctype.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 
@@ -61,6 +81,26 @@ static int set_derived_value(struct avp *avp, int dtype, const char *v)
 		else return -1;
 		return fd_msg_avp_value_encode(&ss, avp) ? -1 : 0;
 	}
+}
+
+/* Enumerated AVPs (CC-Request-Type, Auth-Session-State, ...): accept the dictionary name
+ * ("INITIAL_REQUEST") as well as the number. 0 = found. */
+static int try_enum(struct dict_object *avp, const char *name, union avp_value *out)
+{
+	struct dict_object *type = NULL, *ev = NULL;
+	struct dict_enumval_request rq;
+	struct dict_enumval_data ed;
+
+	if (!isalpha((unsigned char)name[0])) return -1;
+	if (fd_dict_search(fd_g_config->cnf_dict, DICT_TYPE, TYPE_OF_AVP, avp, &type, 0) || !type) return -1;
+	memset(&rq, 0, sizeof(rq));
+	rq.type_obj = type;
+	rq.search.enum_name = (char *)name;
+	if (fd_dict_search(fd_g_config->cnf_dict, DICT_ENUMVAL, ENUMVAL_BY_STRUCT, &rq, &ev, ENOENT)) return -1;
+	memset(&ed, 0, sizeof(ed));
+	if (fd_dict_getval(ev, &ed)) return -1;
+	*out = ed.enum_value;
+	return 0;
 }
 
 #define DM_MAX_REPEAT 64  /* cap on repeat="true" iterations */
@@ -156,9 +196,9 @@ static switch_status_t encode_one(dm_avp_tmpl_t *t, msg_or_avp *parent,
 		 * silently sending a wrapped value (see dm_num.h) */
 		switch (t->basetype) {
 		case AVP_TYPE_OCTETSTRING: val.os.data = (uint8_t *)v; val.os.len = strlen(v); break;
-		case AVP_TYPE_INTEGER32:   bad = dm_parse_i64(v, &sv, INT32_MIN, INT32_MAX); val.i32 = (int32_t)sv; break;
+		case AVP_TYPE_INTEGER32:   if (!try_enum(t->dict_avp, v, &val)) break; bad = dm_parse_i64(v, &sv, INT32_MIN, INT32_MAX); val.i32 = (int32_t)sv; break;
 		case AVP_TYPE_INTEGER64:   bad = dm_parse_i64(v, &sv, INT64_MIN, INT64_MAX); val.i64 = sv; break;
-		case AVP_TYPE_UNSIGNED32:  bad = dm_parse_u64(v, &uv, UINT32_MAX); val.u32 = (uint32_t)uv; break;
+		case AVP_TYPE_UNSIGNED32:  if (!try_enum(t->dict_avp, v, &val)) break; bad = dm_parse_u64(v, &uv, UINT32_MAX); val.u32 = (uint32_t)uv; break;
 		case AVP_TYPE_UNSIGNED64:  bad = dm_parse_u64(v, &uv, UINT64_MAX); val.u64 = uv; break;
 		case AVP_TYPE_FLOAT32:     val.f32 = strtof(v, &end); break;
 		case AVP_TYPE_FLOAT64:     val.f64 = strtod(v, &end); break;
@@ -307,13 +347,23 @@ static void add_avp_header(switch_event_t *ev, const char *flat, const char *val
 
 #define DM_MAX_DEPTH 16   /* a peer can nest Grouped AVPs ~2M deep; don't recurse that far */
 
-static void walk_avps(msg_or_avp *parent, const char *prefix, switch_event_t *ev, int depth)
+#define DM_MAX_AVPS 2048  /* decoded AVPs per message: add_avp_header dedupe is quadratic in repeats */
+
+static void walk_avps(msg_or_avp *parent, const char *prefix, switch_event_t *ev, int depth, int *budget)
 {
 	struct avp *a = NULL;
 
 	fd_msg_browse(parent, MSG_BRW_FIRST_CHILD, &a, NULL);
 	while (a) {
 		struct avp_hdr *ah = NULL;
+		if ((*budget)-- <= 0) {
+			if (*budget == -1) {
+				switch_event_add_header_string(ev, SWITCH_STACK_BOTTOM, "DM-Decode-Truncated", "1");
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+								  "diameter: message has more than %d AVPs, rest not decoded\n", DM_MAX_AVPS);
+			}
+			return;
+		}
 		struct dict_object *model = NULL;
 		char flat[512];
 
@@ -332,7 +382,7 @@ static void walk_avps(msg_or_avp *parent, const char *prefix, switch_event_t *ev
 					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
 									  "diameter: AVP %s nested deeper than %d levels, children skipped\n", flat, DM_MAX_DEPTH);
 				} else {
-					walk_avps(a, fname, ev, depth + 1);
+					walk_avps(a, fname, ev, depth + 1, budget);
 				}
 			} else if (ah->avp_value) {
 				char vbuf[1024];
@@ -435,6 +485,7 @@ switch_status_t dm_codec_decode(struct msg *m, switch_event_t *ev)
 {
 	/* best effort: resolves models for all dictionary-known AVPs */
 	fd_msg_parse_dict(m, fd_g_config->cnf_dict, NULL);
-	walk_avps(m, NULL, ev, 0);
+	int budget = DM_MAX_AVPS;
+	walk_avps(m, NULL, ev, 0, &budget);
 	return SWITCH_STATUS_SUCCESS;
 }

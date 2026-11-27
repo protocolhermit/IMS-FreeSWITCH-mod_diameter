@@ -1,3 +1,22 @@
+/*
+ * mod_diameter - Diameter interface module for FreeSWITCH
+ *
+ * Copyright (C) 2026 Protocol Hermit protocolhermit@gmail.com
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
 #include "dm_config.h"
 #include "dm_num.h"
 
@@ -411,6 +430,15 @@ dm_config_t *dm_config_load(void)
 						goto fail;
 					}
 				}
+				{
+					const char *ct = switch_xml_attr(cx, "cache-ttl-ms"), *ck = switch_xml_attr(cx, "cache-key");
+					if (ct && (cfg_u32(ct, &cmd->cache_ttl_ms) || zstr(ck))) {
+						switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+										  "diameter: command %s: cache-ttl-ms needs an unsigned integer and a cache-key\n", cname);
+						goto fail;
+					}
+					if (cmd->cache_ttl_ms) cmd->cache_key = strdup(ck);
+				}
 				if (bootstrap_command(app, cmd) != 0) {
 					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
 									  "diameter: cannot bootstrap command %u\n", cmd->code);
@@ -461,6 +489,7 @@ void dm_config_free(dm_config_t *c)
 			free_avp_list(m->answer_avps);
 			switch_safe_free(m->name);
 			switch_safe_free(m->answer_result);
+			switch_safe_free(m->cache_key);
 			free(m);
 			m = mnext;
 		}

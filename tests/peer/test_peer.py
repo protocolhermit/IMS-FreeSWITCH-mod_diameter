@@ -4,6 +4,7 @@ Usage: test_peer.py [normal|silent|error|pnr|bigdata|binary|ro_once|inbound]
 """
 import datetime
 import logging
+import os
 import signal
 import sys
 import threading
@@ -125,7 +126,7 @@ print(f"test peer up, mode={MODE}", flush=True)
 
 
 def send_pnr():
-    time.sleep(6)                            # wait for FS to connect
+    time.sleep(float(os.environ.get("PNR_DELAY", 6)))                           # wait for FS to connect
     req = PushNotificationRequest()
     req.session_id = f"hss.mmtel.test;{int(time.time())};0"
     req.origin_host = b"hss.mmtel.test"

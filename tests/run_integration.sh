@@ -123,6 +123,48 @@ scenario_rf_acct() {
 	stop_fs; stop_peer
 }
 
+scenario_enum_name() {
+	rm -rf /tmp/dm_fs/econf; cp -r "$DIR/fs_sandbox/conf" /tmp/dm_fs/econf
+	start_peer normal; DM_CONF=/tmp/dm_fs/econf start_fs
+	$FS_CLI -x "diameter request app=Ro command=CCR avp:cc_request_type=INITIAL_REQUEST avp:cc_request_number=0 avp:cc_requested_time=30" 2>&1 | grep -q "^+OK OK" \
+		&& { PASS=$((PASS+1)); echo "PASS: enumerated AVP accepted by name"; } || { FAIL=$((FAIL+1)); echo "FAIL: enum name"; }
+	$FS_CLI -x "diameter request app=Ro command=CCR avp:cc_request_type=NOT_A_NAME avp:cc_request_number=0" 2>&1 | grep -q "^-ERR LOCAL_MISSING_AVP" \
+		&& { PASS=$((PASS+1)); echo "PASS: unknown enum name rejected"; } || { FAIL=$((FAIL+1)); echo "FAIL: bad enum name"; }
+	stop_fs; stop_peer
+}
+
+scenario_cache() {
+	rm -rf /tmp/dm_fs/cconf; cp -r "$DIR/fs_sandbox/conf" /tmp/dm_fs/cconf
+	sed -i 's|<command code="306" name="UDR">|<command code="306" name="UDR" cache-ttl-ms="2500" cache-key="sip_to_uri">|' /tmp/dm_fs/cconf/freeswitch.xml
+	start_peer normal; DM_CONF=/tmp/dm_fs/cconf start_fs
+	call 9042
+	expect_log "DM_TEST ext=9042 first cache=miss result=OK code=2001" "cache: first UDR goes to the peer"
+	expect_log "DM_TEST ext=9042 second cache=hit result=OK code=2001" "cache: second UDR answered locally"
+	$FS_CLI -x "diameter cache" 2>&1 | grep -q "^1 cached" \
+		&& { PASS=$((PASS+1)); echo "PASS: cache holds one answer"; } || { FAIL=$((FAIL+1)); echo "FAIL: cache count"; }
+	sleep 3
+	call 9043
+	expect_log "DM_TEST ext=9043 first cache=miss" "cache: entry expired after TTL"
+	$FS_CLI -x "diameter cache flush" >/dev/null 2>&1
+	$FS_CLI -x "diameter cache" 2>&1 | grep -q "^0 cached" \
+		&& { PASS=$((PASS+1)); echo "PASS: cache flush"; } || { FAIL=$((FAIL+1)); echo "FAIL: cache flush"; }
+	stop_fs; stop_peer
+}
+
+scenario_cache_pnr() {
+	rm -rf /tmp/dm_fs/cconf; cp -r "$DIR/fs_sandbox/conf" /tmp/dm_fs/cconf
+	sed -i 's|<command code="306" name="UDR">|<command code="306" name="UDR" cache-ttl-ms="120000" cache-key="sip_to_uri">|' /tmp/dm_fs/cconf/freeswitch.xml
+	PNR_DELAY=30 start_peer pnr; DM_CONF=/tmp/dm_fs/cconf start_fs
+	call 9042
+	$FS_CLI -x "diameter cache" 2>&1 | grep -q "^1 cached" \
+		&& { PASS=$((PASS+1)); echo "PASS: cache populated before PNR"; } || { FAIL=$((FAIL+1)); echo "FAIL: cache not populated (peer PNR too early?)"; }
+	local i; for i in $(seq 1 40); do grep -aq "fired diameter::request" "$LOG" && break; sleep 1; done
+	sleep 1
+	$FS_CLI -x "diameter cache" 2>&1 | grep -q "^0 cached" \
+		&& { PASS=$((PASS+1)); echo "PASS: inbound PNR flushed the cache"; } || { FAIL=$((FAIL+1)); echo "FAIL: PNR did not flush the cache"; }
+	stop_fs; stop_peer
+}
+
 scenario_inbound() {
 	start_peer inbound; start_fs
 	sleep 9
@@ -290,7 +332,7 @@ scenario_answer_avps() {
 	bad_conf 's|<avp name="Origin-State-Id" source="const" value="42"/>|<avp name="Origin-State-Id" source="var" value="x"/>|' "must be valid and source=" "var in <answer> rejected"
 }
 
-ALL="repeat binary answer_script bad_config sh_ok sh_bigdata missing_avp faf ro_ok timeout error_code peer_down pnr api stale_vars rf_acct inbound input_validation hangup api2 time_addr exp_answer fail_fast answer_avps"
+ALL="repeat binary answer_script bad_config sh_ok sh_bigdata missing_avp faf ro_ok timeout error_code peer_down pnr api stale_vars rf_acct inbound input_validation hangup api2 time_addr exp_answer fail_fast answer_avps cache cache_pnr enum_name"
 for s in ${*:-$ALL}; do "scenario_$s"; done
 echo "== $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -1,3 +1,22 @@
+/*
+ * mod_diameter - Diameter interface module for FreeSWITCH
+ *
+ * Copyright (C) 2026 Protocol Hermit protocolhermit@gmail.com
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE   /* dladdr */
 #endif
@@ -12,6 +31,7 @@
 #include "dm_config.h"
 #include "dm_codec.h"
 #include "dm_transaction.h"
+#include "dm_cache.h"
 
 SWITCH_MODULE_LOAD_FUNCTION(mod_diameter_load);
 SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_diameter_shutdown);
@@ -74,6 +94,7 @@ static void clear_results(switch_channel_t *channel)
 	switch_channel_set_variable(channel, "diameter_result_code", NULL);
 	switch_channel_set_variable(channel, "diameter_result_class", NULL);
 	switch_channel_set_variable(channel, "diameter_error_detail", NULL);
+	switch_channel_set_variable(channel, "diameter_cache", NULL);
 	if (switch_channel_get_variables(channel, &vars) == SWITCH_STATUS_SUCCESS) {
 		for (vh = vars->headers; vh; vh = vh->next) {
 			if (!strncmp(vh->name, "diameter_avp_", 13)) switch_channel_set_variable(channel, vh->name, NULL);
@@ -99,6 +120,47 @@ static void set_avp_var(switch_channel_t *channel, const char *name, const char 
 		free(dup);
 	} else {
 		switch_channel_set_variable(channel, name, value);
+	}
+}
+
+/* "<app>|<cmd>|<val1>|<val2>" from the command's cache-key variables; NULL if any is unset */
+static char *cache_key_for(switch_channel_t *channel, const char *app, const char *cmd, const char *vars)
+{
+	char *dup = strdup(vars), *tok, *save = NULL, *key = NULL;
+	switch_stream_handle_t st = { 0 };
+
+	SWITCH_STANDARD_STREAM(st);
+	st.write_function(&st, "%s|%s", app, cmd);
+	for (tok = strtok_r(dup, ", ", &save); tok; tok = strtok_r(NULL, ", ", &save)) {
+		const char *v = switch_channel_get_variable(channel, tok);
+		if (zstr(v)) goto done;
+		st.write_function(&st, "|%s", v);
+	}
+	key = strdup(st.data);
+done:
+	free(dup);
+	free(st.data);
+	return key;
+}
+
+/* decoded answer -> diameter_result_code/class and diameter_avp_* channel variables */
+static void apply_decoded(switch_channel_t *channel, switch_event_t *decoded, int sanitize)
+{
+	switch_event_header_t *h;
+	const char *rc = switch_event_get_header(decoded, "DM-Result-Code");
+
+	if (rc) {
+		uint64_t n;
+		switch_channel_set_variable(channel, "diameter_result_code", rc);
+		switch_channel_set_variable(channel, "diameter_result_class",
+									dm_parse_u64(rc, &n, UINT32_MAX) ? "UNKNOWN" : dm_rc_class(n));
+	}
+	for (h = decoded->headers; h; h = h->next) {
+		if (!strncmp(h->name, "AVP-", 4)) {
+			char varname[600];
+			switch_snprintf(varname, sizeof(varname), "diameter_avp_%s", h->name + 4);
+			set_avp_var(channel, varname, h->value, sanitize);
+		}
 	}
 }
 
@@ -133,7 +195,9 @@ static void do_request(switch_core_session_t *session, const char *app_name, con
 	char *err = NULL;
 	dm_transaction_t *tx;
 	int sanitize, keep_session;
-	char app_nm[64];
+	char app_nm[64], *ckey = NULL;
+	uint32_t cache_ttl = 0, app_id;
+	uint64_t cache_gen = 0;
 
 	if (!faf) clear_results(channel);
 
@@ -149,10 +213,27 @@ static void do_request(switch_core_session_t *session, const char *app_name, con
 	if (timeout > DM_MAX_TIMEOUT_MS) timeout = DM_MAX_TIMEOUT_MS;
 	sanitize = globals.cfg->sanitize_crlf;
 	keep_session = app->keep_session;
+	app_id = app->id;
+	if (!faf && cmd->cache_ttl_ms && (ckey = cache_key_for(channel, app->name, cmd->name, cmd->cache_key))) {
+		switch_event_t *hit = dm_cache_get(ckey);
+		if (hit) {                         /* answered from cache: no peer, no blocking */
+			switch_thread_rwlock_unlock(globals.cfg_rwlock);
+			switch_channel_set_variable(channel, "diameter_result", "OK");
+			switch_channel_set_variable(channel, "diameter_cache", "hit");
+			apply_decoded(channel, hit, sanitize);
+			switch_event_destroy(&hit);
+			free(ckey);
+			return;
+		}
+		cache_ttl = cmd->cache_ttl_ms;
+		cache_gen = dm_cache_gen();
+		switch_channel_set_variable(channel, "diameter_cache", "miss");
+	}
 	snprintf(app_nm, sizeof(app_nm), "%s", app->name);   /* app is freed by a reload once the lock drops */
 	if (globals.cfg->fail_fast && !peer_open_for(app->id)) {
 		switch_thread_rwlock_unlock(globals.cfg_rwlock);
 		local_error(channel, "NO_PEER", "no Diameter peer in OPEN state");
+		free(ckey);
 		return;
 	}
 
@@ -160,6 +241,7 @@ static void do_request(switch_core_session_t *session, const char *app_name, con
 		switch_thread_rwlock_unlock(globals.cfg_rwlock);
 		local_error(channel, (err && !strcmp(err, DM_ERR_INTERNAL)) ? "LOCAL_ENCODE_ERROR" : "LOCAL_MISSING_AVP", err);
 		free(err);
+		free(ckey);
 		return;
 	}
 	tx = dm_tx_send(&m, timeout, faf, switch_core_session_get_uuid(session), app->name, cmd->name);
@@ -176,22 +258,15 @@ static void do_request(switch_core_session_t *session, const char *app_name, con
 	/* default class when there is no Result-Code: no answer (TIMEOUT/SEND_FAILED) vs odd answer */
 	switch_channel_set_variable(channel, "diameter_result_class", strcmp(dm_tx_result(tx), "OK") ? "NO_ANSWER" : "UNKNOWN");
 	if (dm_tx_decoded(tx)) {
-		switch_event_header_t *h;
 		const char *rc = switch_event_get_header(dm_tx_decoded(tx), "DM-Result-Code");
-		if (rc) {
-			uint64_t n;
-			switch_channel_set_variable(channel, "diameter_result_code", rc);
-			switch_channel_set_variable(channel, "diameter_result_class",
-										dm_parse_u64(rc, &n, UINT32_MAX) ? "UNKNOWN" : dm_rc_class(n));
-		}
-		for (h = dm_tx_decoded(tx)->headers; h; h = h->next) {
-			if (!strncmp(h->name, "AVP-", 4)) {
-				char varname[600];
-				switch_snprintf(varname, sizeof(varname), "diameter_avp_%s", h->name + 4);
-				set_avp_var(channel, varname, h->value, sanitize);
-			}
+		apply_decoded(channel, dm_tx_decoded(tx), sanitize);
+		/* only a clean 2xxx answer is worth replaying */
+		if (ckey && cache_ttl && rc && strlen(rc) == 4 && rc[0] == '2') {
+			dm_cache_put(ckey, app_id, dm_tx_decoded(tx), cache_ttl, cache_gen);
 		}
 	}
+	if (!strcmp(dm_tx_result(tx), "OK") && !ckey) dm_cache_flush_app(app_id);   /* PUR/SNR etc. changed the data */
+	free(ckey);
 	if (keep_session) {   /* CCR-U/T and ACR interim/stop must reuse the first request's Session-Id */
 		char kname[96];
 		const char *sid = switch_channel_get_variable(channel, "diameter_avp_Session-Id");
@@ -424,15 +499,37 @@ static int dm_make_answer(struct msg **msg, const char *result, dm_avp_tmpl_t *e
 	return rc;
 }
 
-typedef struct {
+typedef struct dm_async {
 	struct msg *req;
 	dm_avp_tmpl_t *extra;
 	dm_pending_t *pend;
 	uint32_t wait_ms;
 	char result[64];
+	pthread_t th;
+	int done;                  /* set by the worker as its last act, under async_mu */
+	struct dm_async *next;
 } dm_async_t;
 
-static volatile int async_inflight;   /* shutdown waits for workers before tearing the core down */
+/* Workers are joinable, never detached: shutdown joins them, so no thread is still running
+ * module code when the .so is dlclosed. Finished ones are reaped on the next spawn. */
+static dm_async_t *async_list;
+static pthread_mutex_t async_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void async_reap(int all)
+{
+	dm_async_t **pp, *w;
+	for (;;) {
+		w = NULL;
+		pthread_mutex_lock(&async_mu);
+		for (pp = &async_list; *pp; pp = &(*pp)->next) {
+			if (all || (*pp)->done) { w = *pp; *pp = w->next; break; }
+		}
+		pthread_mutex_unlock(&async_mu);
+		if (!w) return;
+		pthread_join(w->th, NULL);
+		free(w);
+	}
+}
 
 static void *dm_answer_worker(void *arg)
 {
@@ -443,27 +540,33 @@ static void *dm_answer_worker(void *arg)
 	if (dm_make_answer(&m, w->result, w->extra) == 0 && fd_msg_send(&m, NULL, NULL) != 0) {
 		fd_msg_free(m);
 	}
-	free(w);
-	__sync_fetch_and_sub(&async_inflight, 1);
+	pthread_mutex_lock(&async_mu);
+	w->done = 1;
+	pthread_mutex_unlock(&async_mu);
 	return NULL;
 }
 
 /* Takes ownership of *msg on success (sets it NULL). */
 static int dm_answer_async(struct msg **msg, dm_pending_t *pend, uint32_t wait_ms, const char *result, dm_avp_tmpl_t *extra)
 {
-	pthread_t th;
-	dm_async_t *w = calloc(1, sizeof(*w));
+	dm_async_t *w;
 
-	if (!w) return -1;
+	async_reap(0);
+	if (!(w = calloc(1, sizeof(*w)))) return -1;
 	w->req = *msg; w->extra = extra; w->pend = pend; w->wait_ms = wait_ms;
 	snprintf(w->result, sizeof(w->result), "%s", result);
-	__sync_fetch_and_add(&async_inflight, 1);
-	if (pthread_create(&th, NULL, dm_answer_worker, w) != 0) {
-		__sync_fetch_and_sub(&async_inflight, 1);
+	pthread_mutex_lock(&async_mu);
+	w->next = async_list;
+	async_list = w;
+	pthread_mutex_unlock(&async_mu);
+	if (pthread_create(&w->th, NULL, dm_answer_worker, w) != 0) {
+		dm_async_t **pp;
+		pthread_mutex_lock(&async_mu);
+		for (pp = &async_list; *pp; pp = &(*pp)->next) if (*pp == w) { *pp = w->next; break; }
+		pthread_mutex_unlock(&async_mu);
 		free(w);
 		return -1;
 	}
-	pthread_detach(th);
 	*msg = NULL;
 	return 0;
 }
@@ -509,6 +612,7 @@ static int dm_server_cb(struct msg **msg, struct avp *avp, struct session *sess,
 	switch_thread_rwlock_unlock(globals.cfg_rwlock);
 
 	if (configured) {
+		dm_cache_flush_app(hdr->msg_appl);      /* PNR etc.: cached answers for this app may be stale */
 		if (wait_ms) pend = pending_add();      /* must exist before the event can be seen */
 		if (switch_event_create_subclass(&ev, SWITCH_EVENT_CUSTOM, "diameter::request") == SWITCH_STATUS_SUCCESS) {
 			char buf[32];
@@ -736,6 +840,13 @@ SWITCH_STANDARD_API(diameter_api_function)
 req_done:
 		if (psession) switch_core_session_rwunlock(psession);
 		switch_event_destroy(&overrides);
+	} else if (!strcasecmp(argv[0], "cache")) {
+		if (argc > 1 && !strcasecmp(argv[1], "flush")) {
+			dm_cache_flush_app(0);
+			stream->write_function(stream, "+OK\n");
+		} else {
+			stream->write_function(stream, "%d cached answer(s)\n", dm_cache_count());
+		}
 	} else if (!strcasecmp(argv[0], "answer")) {
 		/* diameter answer id=<DM-Request-Id> result=<DIAMETER_...> : reply to a pending inbound request */
 		const char *rid = NULL, *res = NULL;
@@ -855,11 +966,12 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_diameter_shutdown)
 		 * frees its dispatch lists). No cfg lock: unregister waits for in-flight
 		 * callbacks, which take the read lock. */
 		dm_server_unregister_all();
-		while (async_inflight) switch_yield(100000);   /* workers send their answers while the core is still up */
+		async_reap(1);   /* join workers: they send their answers while the core is still up */
 		fd_core_shutdown();
 		fd_core_wait_shutdown_complete();
 		setenv(DM_SHUTDOWN_ENV, "1", 1);
 	}
+	dm_cache_flush_app(0);
 	dm_config_free(globals.cfg);
 	globals.cfg = NULL;
 	switch_event_free_subclass("diameter::answer");

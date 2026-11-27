@@ -10,7 +10,6 @@ Companion documents:
 
 - [README.md](../README.md) — quick reference (build, config cheat-sheet, variable contract)
 - [docs/mod_diameter_spec.md](mod_diameter_spec.md) — the original requirement specification
-- [docs/superpowers/specs/2026-07-07-mod-diameter-design.md](superpowers/specs/2026-07-07-mod-diameter-design.md) — the approved design, including every deliberate deviation from the original spec
 
 ---
 

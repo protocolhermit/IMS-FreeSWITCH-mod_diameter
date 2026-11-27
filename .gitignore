@@ -7,3 +7,4 @@ mod_diameter.la
 tests/peer/venv/
 .superpowers/
 tests/test_num
+docs/superpowers/

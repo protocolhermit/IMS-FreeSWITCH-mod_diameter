@@ -40,7 +40,7 @@
         <define name="User-Identity"   code="700" vendor-id="10415" base-type="grouped"/>
         <define name="MSISDN"          code="701" vendor-id="10415" base-type="octetstring"/>
         <define name="User-Data"       code="606" vendor-id="10415" base-type="octetstring"/>
-        <define name="Sh-User-Data"    code="702" vendor-id="10415" base-type="octetstring" m-bit="may"/>
+        <!-- Sh User-Data (702) is already "User-Data-29.329" in dict_dcca_3gpp; a define here would clash. -->
         <define name="Data-Reference"  code="703" vendor-id="10415" base-type="integer32"/>
         <define name="Public-Identity" code="601" vendor-id="10415" base-type="octetstring"/>
       </dictionary>
@@ -196,6 +196,16 @@
           <action application="set" data="caller_id_number_3=1003"/>
           <action application="diameter_request" data="app=Ro command=CCR"/>
           <action application="log" data="NOTICE DM_TEST ext=9010 result=${diameter_result} class=${diameter_result_class}"/>
+        </condition>
+      </extension>
+      <extension name="sh_cache">
+        <condition field="destination_number" expression="^904[23]$">
+          <action application="answer"/>
+          <action application="set" data="sip_to_uri=sip:alice@ims.test"/>
+          <action application="diameter_request" data="app=Sh command=UDR"/>
+          <action application="log" data="NOTICE DM_TEST ext=${destination_number} first cache=${diameter_cache} result=${diameter_result} code=${diameter_result_code}"/>
+          <action application="diameter_request" data="app=Sh command=UDR"/>
+          <action application="log" data="NOTICE DM_TEST ext=${destination_number} second cache=${diameter_cache} result=${diameter_result} code=${diameter_result_code}"/>
         </condition>
       </extension>
       <extension name="rf_acr_twice">

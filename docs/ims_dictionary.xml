@@ -5,7 +5,10 @@
 <define name="Public-Identity"       code="601" vendor-id="10415" base-type="octetstring"/>
 <define name="User-Identity"         code="700" vendor-id="10415" base-type="grouped"/>
 <define name="MSISDN"                code="701" vendor-id="10415" base-type="octetstring"/>
-<define name="User-Data"             code="702" vendor-id="10415" base-type="octetstring"/>
+<!-- Sh User-Data (702) is NOT defined here: freeDiameter 1.2.1 dict_dcca_3gpp already names it
+     "User-Data-29.329" (plain "User-Data" is Cx code 606), so any define for 702 is skipped or
+     rejected as a code clash. Use the name User-Data-29.329; a decoded answer lands in
+     diameter_avp_User-Data-29.329. -->
 <define name="Data-Reference"        code="703" vendor-id="10415" base-type="integer32"/>
 <define name="Service-Indication"    code="704" vendor-id="10415" base-type="octetstring"/>
 <define name="Subs-Req-Type"         code="705" vendor-id="10415" base-type="integer32"/>
